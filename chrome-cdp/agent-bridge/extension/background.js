@@ -87,6 +87,205 @@ async function evaluate(tabId, expression) {
 
 const sel = (s) => JSON.stringify(s);
 
+/**
+ * Flatten Page.getFrameTree into a list of frames (id, parentId, url, name).
+ * Frames are needed because same-origin-only DOM access cannot reach
+ * cross-origin iframes; CDP can, one execution context per frame.
+ */
+async function listFrames(tabId) {
+  const tree = await send(tabId, "Page.getFrameTree", {});
+  const out = [];
+  const walk = (node, depth) => {
+    if (!node || !node.frame) return;
+    const f = node.frame;
+    out.push({
+      frameId: f.id,
+      parentId: f.parentId || null,
+      depth,
+      url: (f.url || "").slice(0, 300),
+      name: f.name || "",
+      securityOrigin: f.securityOrigin || "",
+    });
+    for (const child of node.childFrames || []) walk(child, depth + 1);
+  };
+  walk(tree && tree.frameTree, 0);
+  return out;
+}
+
+/** Resolve a frame by index, frameId, or URL substring; default is the main frame. */
+async function resolveFrame(tabId, p) {
+  const frames = await listFrames(tabId);
+  if (!frames.length) throw new Error("no frames in tab " + tabId);
+  let hit = frames[0];
+  if (p.frameId) {
+    hit = frames.find((f) => f.frameId === p.frameId);
+    if (!hit) throw new Error("unknown frameId: " + p.frameId);
+  } else if (p.frameUrl) {
+    hit = frames.find((f) => f.url.includes(String(p.frameUrl)));
+    if (!hit) throw new Error("no frame whose url contains: " + p.frameUrl);
+  } else if (Number.isInteger(p.frameIndex)) {
+    hit = frames[Number(p.frameIndex)];
+    if (!hit) throw new Error("frameIndex out of range: " + p.frameIndex);
+  }
+  return hit;
+}
+
+/**
+ * The context to evaluate a frame's DOM in. The main frame runs in its own
+ * default world so refs live where page scripts and `__dshAgentBridgeRefState_v1`
+ * already are; sub-frames get an isolated world because their default world is
+ * not addressable without tracking executionContextCreated events.
+ */
+function evalFrameId(frame) {
+  return frame && frame.depth > 0 ? frame.frameId : undefined;
+}
+
+/**
+ * Create an isolated world in a frame and return its execution context id.
+ * IsolatedWorld keeps our probes out of the page's own globals, so refs and
+ * helpers cannot collide with page scripts.
+ */
+async function frameContext(tabId, frameId) {
+  const r = await send(tabId, "Page.createIsolatedWorld", {
+    frameId,
+    worldName: "__dshAgentBridgeWorld",
+    grantUniveralAccess: true,
+  });
+  return r.executionContextId;
+}
+
+/** Evaluate inside one frame (falls back to the tab's main world). */
+async function evaluateIn(tabId, expression, frameId) {
+  if (!frameId) return evaluate(tabId, expression);
+  const contextId = await frameContext(tabId, frameId);
+  const r = await send(tabId, "Runtime.evaluate", {
+    expression,
+    contextId,
+    returnByValue: true,
+    awaitPromise: true,
+    userGesture: true,
+  });
+  if (r.exceptionDetails) {
+    const d = r.exceptionDetails;
+    throw new Error((d.exception && d.exception.description) || d.text || "eval error");
+  }
+  return r.result ? r.result.value : undefined;
+}
+
+/** Evaluate and keep the remote object alive (needed for DOM.setFileInputFiles). */
+async function evaluateHandleIn(tabId, expression, frameId) {
+  const contextId = frameId ? await frameContext(tabId, frameId) : undefined;
+  const r = await send(tabId, "Runtime.evaluate", {
+    expression,
+    ...(contextId ? { contextId } : {}),
+    returnByValue: false,
+    awaitPromise: true,
+    userGesture: true,
+  });
+  if (r.exceptionDetails) {
+    const d = r.exceptionDetails;
+    throw new Error((d.exception && d.exception.description) || d.text || "eval error");
+  }
+  return r.result || {};
+}
+
+/** Locate a click target (ref or selector) inside a frame, returning its viewport centre. */
+function targetExpr(p) {
+  if (Number.isInteger(p.ref)) {
+    return `(() => {
+      const s = window["__dshAgentBridgeRefState_v1"];
+      const e = s && s.byRef.get(${Number(p.ref)});
+      if (!e || !e.isConnected) return null;
+      e.scrollIntoView({block: "center", inline: "center"});
+      const r = e.getBoundingClientRect();
+      return {x: r.x + r.width / 2, y: r.y + r.height / 2, w: r.width, h: r.height};
+    })()`;
+  }
+  if (p.selector) {
+    return `(() => {
+      const e = document.querySelector(${sel(p.selector)});
+      if (!e) return null;
+      e.scrollIntoView({block: "center", inline: "center"});
+      const r = e.getBoundingClientRect();
+      return {x: r.x + r.width / 2, y: r.y + r.height / 2, w: r.width, h: r.height};
+    })()`;
+  }
+  return null;
+}
+
+/**
+ * Viewport-space centre of a click target. The main frame keeps the cheap JS
+ * path; nested frames go through the DOM agent, whose quad coordinates are
+ * always in the top frame's viewport. A child-frame getBoundingClientRect is
+ * relative to that child frame, so feeding it to Input events would click next
+ * to the real element.
+ */
+async function targetBox(tabId, frame, p) {
+  const fid = evalFrameId(frame);
+  if (!fid) {
+    const expr = targetExpr(p);
+    if (!expr) throw new Error("target needs ref from snapshot or selector");
+    const box = await evaluate(tabId, expr);
+    if (!box) {
+      throw new Error(Number.isInteger(p.ref) ? `stale or unknown ref: ${p.ref}` : `selector not found: ${p.selector}`);
+    }
+    return box;
+  }
+  const owner = await send(tabId, "DOM.getFrameOwner", { frameId: fid });
+  if (!owner || !owner.nodeId) throw new Error("frame owner element not found");
+  await send(tabId, "DOM.requestChildNodes", { nodeId: owner.nodeId, pierce: true, depth: 2 });
+  const desc = await send(tabId, "DOM.describeNode", { nodeId: owner.nodeId, pierce: true, depth: 2 });
+  const docNode = desc && desc.node && desc.node.contentDocument;
+  if (!docNode || !docNode.nodeId) throw new Error("frame content document not exposed");
+  let selector;
+  let mark = null;
+  if (Number.isInteger(p.ref)) {
+    mark = "dsh-dom-ref-" + p.ref + "-" + Date.now().toString(36);
+    const ok = await evaluateIn(
+      tabId,
+      `(() => {
+        const s = window["__dshAgentBridgeRefState_v1"];
+        const e = s && s.byRef.get(${Number(p.ref)});
+        if (!e || !e.isConnected) return false;
+        e.setAttribute("data-dsh-dom-ref", ${JSON.stringify(mark)});
+        return true;
+      })()`,
+      fid,
+    );
+    if (!ok) throw new Error(`stale or unknown ref: ${p.ref}`);
+    selector = `[data-dsh-dom-ref="${mark}"]`;
+  } else if (p.selector) {
+    selector = String(p.selector);
+  } else {
+    throw new Error("target needs ref from snapshot or selector");
+  }
+  let nodeId;
+  try {
+    const q = await send(tabId, "DOM.querySelector", { nodeId: docNode.nodeId, selector });
+    nodeId = q && q.nodeId;
+  } finally {
+    if (mark) {
+      await evaluateIn(
+        tabId,
+        `(() => { const e = document.querySelector('[data-dsh-dom-ref="${mark}"]'); if (e) e.removeAttribute("data-dsh-dom-ref"); })()`,
+        fid,
+      ).catch(() => {});
+    }
+  }
+  if (!nodeId) {
+    throw new Error(Number.isInteger(p.ref) ? `stale or unknown ref: ${p.ref}` : `selector not found: ${p.selector}`);
+  }
+  const r = await send(tabId, "DOM.getContentQuads", { nodeId });
+  const list = r && r.quads;
+  if (!list || !list.length) throw new Error("target has no layout box (is it rendered?)");
+  let x = 0, y = 0;
+  for (const quad of list) {
+    x += (quad[0] + quad[2] + quad[4] + quad[6]) / 4;
+    y += (quad[1] + quad[3] + quad[5] + quad[7]) / 4;
+  }
+  return { x: x / list.length, y: y / list.length };
+}
+
 async function execute(cmd) {
   const p = cmd.params || {};
   switch (cmd.action) {
@@ -397,34 +596,10 @@ async function execute(cmd) {
       const t = await pickTab(p);
       if (!t) throw new Error("no matching tab");
       await attach(t.id);
-      let box;
-      let clicked;
-      if (Number.isInteger(p.ref)) {
-        box = await evaluate(
-          t.id,
-          `(() => {
-            const state = window["__dshAgentBridgeRefState_v1"];
-            const e = state && state.byRef.get(${Number(p.ref)});
-            if (!e || !e.isConnected) return null;
-            e.scrollIntoView({block: "center", inline: "center"});
-            const r = e.getBoundingClientRect();
-            return {x: r.x + r.width / 2, y: r.y + r.height / 2};
-          })()`
-        );
-        if (!box) throw new Error("stale or unknown ref: " + p.ref);
-        clicked = "ref " + p.ref;
-      } else {
-        if (!p.selector) throw new Error("click needs ref from snapshot or selector");
-        box = await evaluate(
-          t.id,
-          `(() => { const e = document.querySelector(${sel(p.selector)}); if (!e) return null;
-            e.scrollIntoView({block:'center', inline:'center'});
-            const r = e.getBoundingClientRect();
-            return {x: r.x + r.width/2, y: r.y + r.height/2, w: r.width, h: r.height}; })()`
-        );
-        if (!box) throw new Error("selector not found: " + p.selector);
-        clicked = p.selector;
-      }
+      const frame = await resolveFrame(t.id, p);
+      const box = await targetBox(t.id, frame, p);
+      if (!box) throw new Error("click needs ref from snapshot or selector");
+      const clicked = Number.isInteger(p.ref) ? `ref ${p.ref}` : p.selector;
       await send(t.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y });
       await send(t.id, "Input.dispatchMouseEvent", {
         type: "mousePressed", x: box.x, y: box.y, button: "left", clickCount: 1, buttons: 1,
@@ -432,7 +607,7 @@ async function execute(cmd) {
       await send(t.id, "Input.dispatchMouseEvent", {
         type: "mouseReleased", x: box.x, y: box.y, button: "left", clickCount: 1, buttons: 0,
       });
-      return { tabId: t.id, clicked, x: Math.round(box.x), y: Math.round(box.y) };
+      return { tabId: t.id, clicked, frameId: frame.frameId, x: Math.round(box.x), y: Math.round(box.y) };
     }
 
     case "type": {
@@ -485,15 +660,181 @@ async function execute(cmd) {
       return { tabId: t.id, key: p.key };
     }
 
+    case "hover": {
+      const t = await pickTab(p);
+      if (!t) throw new Error("no matching tab");
+      await attach(t.id);
+      const frame = await resolveFrame(t.id, p);
+      const box = await targetBox(t.id, frame, p);
+      // A real hover is a move plus a short dwell; single-shot moves are often
+      // ignored by menus that open on mouseenter after a tick.
+      await send(t.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y, buttons: 0 });
+      await new Promise((r) => setTimeout(r, 80));
+      await send(t.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x + 1, y: box.y, buttons: 0 });
+      await new Promise((r) => setTimeout(r, 80));
+      await send(t.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y, buttons: 0 });
+      return {
+        tabId: t.id,
+        target: Number.isInteger(p.ref) ? `ref ${p.ref}` : p.selector,
+        frameId: frame.frameId,
+        x: Math.round(box.x),
+        y: Math.round(box.y),
+      };
+    }
+
+    case "contextClick": {
+      const t = await pickTab(p);
+      if (!t) throw new Error("no matching tab");
+      await attach(t.id);
+      const frame = await resolveFrame(t.id, p);
+      const box = await targetBox(t.id, frame, p);
+      await send(t.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y, buttons: 0 });
+      await send(t.id, "Input.dispatchMouseEvent", {
+        type: "mousePressed", x: box.x, y: box.y, button: "right", clickCount: 1, buttons: 2,
+      });
+      await send(t.id, "Input.dispatchMouseEvent", {
+        type: "mouseReleased", x: box.x, y: box.y, button: "right", clickCount: 1, buttons: 0,
+      });
+      return {
+        tabId: t.id,
+        target: Number.isInteger(p.ref) ? `ref ${p.ref}` : p.selector,
+        frameId: frame.frameId,
+        x: Math.round(box.x),
+        y: Math.round(box.y),
+      };
+    }
+
+    case "upload": {
+      const t = await pickTab(p);
+      if (!t) throw new Error("no matching tab");
+      await attach(t.id);
+      const files = Array.isArray(p.files) ? p.files.filter((f) => typeof f === "string" && f) : [];
+      if (!files.length) throw new Error("upload needs a non-empty files array of absolute paths");
+      const frame = await resolveFrame(t.id, p);
+      const expr = Number.isInteger(p.ref)
+        ? `(() => { const s = window["__dshAgentBridgeRefState_v1"]; const e = s && s.byRef.get(${Number(p.ref)});
+            if (!e || !e.isConnected) return null; return e; })()`
+        : p.selector
+          ? `(() => { const e = document.querySelector(${sel(p.selector)}); return e; })()`
+          : null;
+      if (!expr) throw new Error("upload needs ref or selector pointing at an input[type=file]");
+      const handle = await evaluateHandleIn(t.id, expr, evalFrameId(frame));
+      if (!handle || !handle.objectId) {
+        throw new Error(Number.isInteger(p.ref) ? `stale or unknown ref: ${p.ref}` : `selector not found: ${p.selector}`);
+      }
+      try {
+        await send(t.id, "DOM.setFileInputFiles", { files, objectId: handle.objectId });
+      } finally {
+        await send(t.id, "Runtime.releaseObject", { objectId: handle.objectId }).catch(() => {});
+      }
+      const after = await evaluateIn(
+        t.id,
+        `(() => { const e = ${Number.isInteger(p.ref) ? `(window["__dshAgentBridgeRefState_v1"] && window["__dshAgentBridgeRefState_v1"].byRef.get(${Number(p.ref)}))` : `document.querySelector(${sel(p.selector)})`};
+          if (!e) return null;
+          return { name: e.name || "", files: Array.from(e.files || []).map((f) => f.name), accept: e.accept || "" }; })()`,
+        evalFrameId(frame),
+      );
+      return {
+        tabId: t.id,
+        frameId: frame.frameId,
+        requested: files.length,
+        accepted: after ? after.files : [],
+        name: after ? after.name : "",
+      };
+    }
+
+    case "drag": {
+      const t = await pickTab(p);
+      if (!t) throw new Error("no matching tab");
+      await attach(t.id);
+      const from = p.from || {};
+      const to = p.to || {};
+      const frame = await resolveFrame(t.id, p);
+      const frameId = evalFrameId(frame);
+      const pointOf = async (spec, label) => {
+        if (Number.isFinite(spec.x) && Number.isFinite(spec.y)) return { x: Number(spec.x), y: Number(spec.y) };
+        const box = await targetBox(t.id, frame, spec);
+        if (!box) throw new Error(`drag ${label} needs x/y or ref/selector`);
+        return { x: box.x, y: box.y };
+      };
+      const a = await pointOf(from, "from");
+      const b = await pointOf(to, "to");
+      const viewport = await evaluateIn(t.id, "({width: innerWidth, height: innerHeight})", undefined);
+      for (const [pt, label] of [[a, "from"], [b, "to"]]) {
+        if (pt.x < 0 || pt.y < 0 || pt.x >= viewport.width || pt.y >= viewport.height) {
+          throw new Error(`drag ${label} point is outside the viewport`);
+        }
+      }
+      const steps = Number.isInteger(p.steps) ? Math.max(2, Math.min(50, p.steps)) : 12;
+      const holdMs = Number.isInteger(p.holdMs) ? Math.max(0, Math.min(2000, p.holdMs)) : 60;
+      await send(t.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x: a.x, y: a.y, buttons: 0 });
+      await new Promise((r) => setTimeout(r, 30));
+      await send(t.id, "Input.dispatchMouseEvent", {
+        type: "mousePressed", x: a.x, y: a.y, button: "left", clickCount: 1, buttons: 1,
+      });
+      // HTML5 drag-and-drop needs intermediate moves with the button held down;
+      // a single jump from source to target is ignored by most libraries.
+      for (let i = 1; i <= steps; i += 1) {
+        const x = a.x + ((b.x - a.x) * i) / steps;
+        const y = a.y + ((b.y - a.y) * i) / steps;
+        await send(t.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "left", buttons: 1 });
+        await new Promise((r) => setTimeout(r, 12));
+      }
+      if (holdMs) await new Promise((r) => setTimeout(r, holdMs));
+      await send(t.id, "Input.dispatchMouseEvent", {
+        type: "mouseReleased", x: b.x, y: b.y, button: "left", clickCount: 1, buttons: 0,
+      });
+      return {
+        tabId: t.id,
+        frameId,
+        from: { x: Math.round(a.x), y: Math.round(a.y) },
+        to: { x: Math.round(b.x), y: Math.round(b.y) },
+        steps,
+      };
+    }
+
+    case "frames": {
+      const t = await pickTab(p);
+      if (!t) throw new Error("no matching tab");
+      await attach(t.id);
+      return { tabId: t.id, frames: await listFrames(t.id) };
+    }
+
     case "shot": {
       const t = await pickTab(p);
       if (!t) throw new Error("no matching tab");
       await attach(t.id);
-      const viewport = await evaluate(t.id, "({width: innerWidth, height: innerHeight, deviceScaleFactor: devicePixelRatio})");
-      const r = await send(t.id, "Page.captureScreenshot", {
+      const viewport = await evaluate(t.id, "({width: innerWidth, height: innerHeight, deviceScaleFactor: devicePixelRatio, scrollX, scrollY})");
+      const opts = {
         format: "png",
         captureBeyondViewport: !!p.full,
-      });
+      };
+      // clip is in CSS pixels of the page (not the viewport), so add scroll
+      // offsets; Chrome multiplies by deviceScaleFactor itself.
+      const clip = p.clip && typeof p.clip === "object" ? p.clip : null;
+      if (clip) {
+        const x = Number(clip.x);
+        const y = Number(clip.y);
+        const width = Number(clip.width);
+        const height = Number(clip.height);
+        if (![x, y, width, height].every(Number.isFinite) || width <= 0 || height <= 0) {
+          throw new Error("clip needs finite x, y, width > 0 and height > 0 (CSS pixels)");
+        }
+        if (clip.selector) {
+          const box = await evaluate(
+            t.id,
+            `(() => { const e = document.querySelector(${sel(String(clip.selector))}); if (!e) return null;
+              e.scrollIntoView({block: "center", inline: "center"});
+              const r = e.getBoundingClientRect();
+              return {x: r.x + scrollX, y: r.y + scrollY, width: r.width, height: r.height}; })()`,
+          );
+          if (!box) throw new Error("clip selector not found: " + clip.selector);
+          opts.clip = { x: box.x, y: box.y, width: box.width, height: box.height, scale: clip.scale || 1 };
+        } else {
+          opts.clip = { x: x + viewport.scrollX, y: y + viewport.scrollY, width, height, scale: clip.scale || 1 };
+        }
+      }
+      const r = await send(t.id, "Page.captureScreenshot", opts);
       return {
         tabId: t.id,
         title: t.title,
@@ -501,6 +842,7 @@ async function execute(cmd) {
         viewportWidth: viewport.width,
         viewportHeight: viewport.height,
         deviceScaleFactor: viewport.deviceScaleFactor,
+        clip: opts.clip || null,
       };
     }
 

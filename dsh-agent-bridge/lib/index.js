@@ -1,5 +1,5 @@
 /**
- * dsh-agent-bridge — model-facing tools over the local DSH Agent Bridge.
+ * dsh-agent-bridge 鈥?model-facing tools over the local DSH Agent Bridge.
  *
  * The bridge is a Chrome extension (chrome.debugger == CDP on the user's own
  * tabs) plus a loopback relay on 127.0.0.1:9231. This plugin only owns the
@@ -11,7 +11,9 @@
 import z from "@deepseek-ai/schemastery";
 import { defineTool } from "@deepseek-ai/dsh-tools";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 /** Cordis plugin name used by loader diagnostics. */
 export const name = "agent-bridge";
@@ -34,23 +36,60 @@ const DEFAULT_WAIT_MS = 15000;
 /** Poll interval while waiting for a page condition. */
 const WAIT_POLL_MS = 300;
 
-/** Shared machine-local token; never printed in tool results. */
-const DEFAULT_TOKEN_FILE = "D:\\Program Files\\soft\\DSH-Agent-Bridge\\chrome-cdp\\agent-bridge\\bridge-token.txt";
-const TOKEN_FILE = process.env.DSH_AGENT_BRIDGE_TOKEN_FILE || DEFAULT_TOKEN_FILE;
+/**
+ * Shared machine-local token; never printed in tool results.
+ *
+ * Resolution order (first readable file wins), so the same package works on
+ * Windows, macOS and Linux without embedding a machine-specific path:
+ *   1. $DSH_AGENT_BRIDGE_TOKEN_FILE
+ *   2. <package>/bridge-token.txt              (flat deployment)
+ *   3. <package>/chrome-cdp/agent-bridge/bridge-token.txt  (full deployment)
+ *   4. $XDG_CONFIG_HOME|~/.config/dsh-agent-bridge/bridge-token.txt
+ *   5. %LOCALAPPDATA%\\dsh-agent-bridge\\bridge-token.txt      (Windows)
+ */
+const PKG_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+
+function tokenCandidates() {
+  const out = [];
+  if (process.env.DSH_AGENT_BRIDGE_TOKEN_FILE) out.push(process.env.DSH_AGENT_BRIDGE_TOKEN_FILE);
+  out.push(join(PKG_ROOT, "bridge-token.txt"));
+  out.push(join(PKG_ROOT, "chrome-cdp", "agent-bridge", "bridge-token.txt"));
+  const configHome =
+    process.env.XDG_CONFIG_HOME || (homedir() ? join(homedir(), ".config") : "");
+  if (configHome) out.push(join(configHome, "dsh-agent-bridge", "bridge-token.txt"));
+  if (process.env.LOCALAPPDATA) {
+    out.push(join(process.env.LOCALAPPDATA, "dsh-agent-bridge", "bridge-token.txt"));
+  }
+  return out;
+}
+
 let bridgeTokenPromise;
 
 async function getBridgeToken() {
   if (!bridgeTokenPromise) {
-    bridgeTokenPromise = readFile(TOKEN_FILE, "utf8")
-      .then((value) => {
+    bridgeTokenPromise = (async () => {
+      const tried = [];
+      for (const file of tokenCandidates()) {
+        let value;
+        try {
+          value = await readFile(file, "utf8");
+        } catch {
+          tried.push(file);
+          continue;
+        }
         const token = value.trim();
-        if (token.length < 40) throw new Error("local token is missing or invalid");
+        if (token.length < 40) {
+          throw new Error(`browser bridge: local token file is too short: ${file}`);
+        }
         return token;
-      })
-      .catch((error) => {
-        bridgeTokenPromise = null;
-        throw new Error(`browser bridge: cannot read local auth token: ${error.message}`);
-      });
+      }
+      throw new Error(
+        `browser bridge: no local auth token found (looked in: ${tried.join(", ")})`,
+      );
+    })().catch((error) => {
+      bridgeTokenPromise = null;
+      throw error;
+    });
   }
   return bridgeTokenPromise;
 }
@@ -170,6 +209,34 @@ const TAB_PARAMS = {
 };
 
 /**
+ * Optional frame targeting. Absent means the tab's main frame; the extra fields
+ * reach cross-origin iframes, which same-origin DOM access cannot touch.
+ */
+const FRAME_PARAMS = {
+  frameId: {
+    type: "string",
+    description: "CDP frame id from browser_frames, for actions inside one iframe.",
+  },
+  frameUrl: {
+    type: "string",
+    description: "Pick the frame whose URL contains this substring. Ignored when frameId is set.",
+  },
+  frameIndex: {
+    type: "integer",
+    description: "Pick a frame by depth-first index from browser_frames (0 is the main frame).",
+  },
+};
+
+/** Copy the frame selector arguments onto a bridge payload. */
+function frameSelector(args) {
+  const out = {};
+  if (args.frameId !== undefined) out.frameId = args.frameId;
+  if (args.frameUrl !== undefined) out.frameUrl = args.frameUrl;
+  if (args.frameIndex !== undefined) out.frameIndex = args.frameIndex;
+  return out;
+}
+
+/**
  * Clip a long string without splitting a surrogate pair.
  *
  * @param value - the page text.
@@ -211,7 +278,7 @@ export function apply(ctx, config) {
             ? value.tabs
                 .map(
                   (t) =>
-                    `${t.index}. [${t.id}] ${t.active ? "*" : " "} ${t.title || "(no title)"} — ${t.url}`,
+                    `${t.index}. [${t.id}] ${t.active ? "*" : " "} ${t.title || "(no title)"} 鈥?${t.url}`,
                 )
                 .join("\n")
             : "No tabs are reachable in Chrome.",
@@ -229,7 +296,7 @@ export function apply(ctx, config) {
     name: "browser_text",
     description:
       "Read the visible text of a Chrome tab (document.body.innerText). This is the cheapest way to " +
-      "read a page the user already has open — including pages behind their login.",
+      "read a page the user already has open 鈥?including pages behind their login.",
     parameters: {
       ...TAB_PARAMS,
       maxChars: {
@@ -243,7 +310,7 @@ export function apply(ctx, config) {
         {
           type: "text",
           text:
-            `Tab ${value.tabId} — ${value.chars} characters` +
+            `Tab ${value.tabId} 鈥?${value.chars} characters` +
             (value.truncated ? ` (showing the first ${value.text.length})` : "") +
             `:\n\n${value.text}`,
         },
@@ -257,7 +324,7 @@ export function apply(ctx, config) {
     },
     presentCall: (args) => ({
       card: "generic",
-      title: `Read page text${args.match ? ` · ${args.match}` : ""}`,
+      title: `Read page text${args.match ? ` 路 ${args.match}` : ""}`,
       kind: "other",
     }),
   });
@@ -265,11 +332,11 @@ export function apply(ctx, config) {
   const snapshotTool = defineTool({
     name: "browser_snapshot",
     description:
-      "Take a semantic snapshot of a Chrome tab: every visible interactive element — links, buttons, inputs, " +
-      "selects and custom role=... widgets — numbered with a [ref]. Call this before acting on a page you have " +
+      "Take a semantic snapshot of a Chrome tab: every visible interactive element 鈥?links, buttons, inputs, " +
+      "selects and custom role=... widgets 鈥?numbered with a [ref]. Call this before acting on a page you have " +
       "not looked at, then pass that number to browser_click or browser_type as ref. A ref tracks the element " +
       "itself, not a CSS path, so it survives re-renders and re-ordering and goes stale only when the page " +
-      "navigates — take a new snapshot then. Prefer ref over guessing a CSS selector.",
+      "navigates 鈥?take a new snapshot then. Prefer ref over guessing a CSS selector.",
     parameters: {
       ...TAB_PARAMS,
       text: {
@@ -286,7 +353,7 @@ export function apply(ctx, config) {
         type: "string",
         description:
           "Only list elements whose name, href, selector or kind contains this text (case-insensitive). " +
-          "Useful on long pages when you already know what you are looking for, e.g. \"登录\".",
+          "Useful on long pages when you already know what you are looking for, e.g. \"鐧诲綍\".",
       },
       diff: {
         type: "boolean",
@@ -303,7 +370,7 @@ export function apply(ctx, config) {
           const bits = [`[${n.ref}] ${n.kind}`];
           if (n.name) bits.push(JSON.stringify(n.name));
           if (n.value) bits.push(`value=${JSON.stringify(n.value)}`);
-          if (n.href) bits.push(`→ ${n.href}`);
+          if (n.href) bits.push(`鈫?${n.href}`);
           if (n.checked) bits.push("checked");
           if (n.readonly) bits.push("readonly");
           if (n.disabled) bits.push("disabled");
@@ -319,19 +386,19 @@ export function apply(ctx, config) {
           value.removed && value.removed.length ? `${value.removed.length} removed` : null,
         ]
           .filter(Boolean)
-          .join(" · ");
+          .join(" 路 ");
         const notes = [];
         if (value.iframes) notes.push(`${value.iframes} iframe(s) not listed (cross-frame is unsupported)`);
-        if (!value.refs) notes.push("refs are not addressable here — fall back to selector");
+        if (!value.refs) notes.push("refs are not addressable here 鈥?fall back to selector");
         const tail = value.nodes.length
           ? "Act with browser_click / browser_type using ref: <number>."
-          : "Nothing matched — try browser_text or widen the filter.";
+          : "Nothing matched 鈥?try browser_text or widen the filter.";
         const contextLines = (value.context || []).map((item) => `${item.kind}: ${item.text}`);
         const text = [
-          `Tab ${value.tabId} — ${value.title || "(no title)"}`,
+          `Tab ${value.tabId} 鈥?${value.title || "(no title)"}`,
           value.url,
           summary,
-          ...(notes.length ? [notes.join(" · ")] : []),
+          ...(notes.length ? [notes.join(" 路 ")] : []),
           "",
           ...lines,
           ...(contextLines.length ? ["", "Page context:", ...contextLines] : []),
@@ -379,7 +446,7 @@ export function apply(ctx, config) {
     },
     presentCall: (args) => ({
       card: "generic",
-      title: `Snapshot${args.filter ? ` · ${args.filter}` : ""}`,
+      title: `Snapshot${args.filter ? ` 路 ${args.filter}` : ""}`,
       kind: "other",
     }),
   });
@@ -387,7 +454,7 @@ export function apply(ctx, config) {
   const clickTool = defineTool({
     name: "browser_click",
     description:
-      "Click an element in a Chrome tab — by `ref` from browser_snapshot (preferred) or by CSS `selector`. " +
+      "Click an element in a Chrome tab 鈥?by `ref` from browser_snapshot (preferred) or by CSS `selector`. " +
       "The element is scrolled into view and the click is a real mouse press at its center, so framework " +
       "handlers and links behave normally. Refs survive re-renders; if the page navigates the ref goes stale " +
       "and you should take a new snapshot.",
@@ -474,12 +541,27 @@ export function apply(ctx, config) {
     name: "browser_shot",
     description:
       "Screenshot a Chrome tab and save it as a PNG on disk; returns the file path so it can be shown " +
-      "or read back. Use full: true for the whole scrollable page.",
+      "or read back. Use full: true for the whole scrollable page, or clip to capture just one rectangle " +
+      "or one element instead of the whole viewport.",
     parameters: {
       ...TAB_PARAMS,
       full: {
         type: "boolean",
         description: "Capture beyond the viewport (whole page). Defaults to false.",
+      },
+      clip: {
+        type: "object",
+        description:
+          "Capture only this region. Give {x, y, width, height} in CSS pixels, or {selector} to clip to an " +
+          "element. Optional scale (1 = CSS pixels, 2 = retina).",
+        properties: {
+          x: { type: "number" },
+          y: { type: "number" },
+          width: { type: "number" },
+          height: { type: "number" },
+          selector: { type: "string" },
+          scale: { type: "number" },
+        },
       },
       path: {
         type: "string",
@@ -489,16 +571,21 @@ export function apply(ctx, config) {
     output: {
       schema: { type: "object", additionalProperties: true },
       render: (_args, value) => [
-        { type: "text", text: `Screenshot saved: ${value.path} (${value.bytes} bytes); viewport ${value.viewportWidth}×${value.viewportHeight} CSS px at device scale ${value.deviceScaleFactor}.` },
+        {
+          type: "text",
+          text:
+            `Screenshot saved: ${value.path} (${value.bytes} bytes); ` +
+            (value.clip
+              ? `clip ${Math.round(value.clip.width)}脳${Math.round(value.clip.height)} CSS px`
+              : `viewport ${value.viewportWidth}脳${value.viewportHeight} CSS px`) +
+            ` at device scale ${value.deviceScaleFactor}.`,
+        },
       ],
     },
     execute: async (args) => {
-      const data = await callBridge(
-        endpoint,
-        "shot",
-        { ...tabSelector(args), full: args.full === true },
-        timeoutMs,
-      );
+      const params = { ...tabSelector(args), full: args.full === true };
+      if (args.clip && typeof args.clip === "object") params.clip = args.clip;
+      const data = await callBridge(endpoint, "shot", params, timeoutMs);
       const dir = args.path ? resolve(args.path) : join(process.cwd(), ".agent-bridge");
       await mkdir(dir, { recursive: true });
       const file = join(dir, `shot-${Date.now()}.png`);
@@ -511,11 +598,12 @@ export function apply(ctx, config) {
         viewportWidth: data.viewportWidth,
         viewportHeight: data.viewportHeight,
         deviceScaleFactor: data.deviceScaleFactor,
+        clip: data.clip,
       };
     },
     presentCall: (args) => ({
       card: "generic",
-      title: `Screenshot${args.full ? " (full page)" : ""}`,
+      title: `Screenshot${args.full ? " (full page)" : args.clip ? " (region)" : ""}`,
       kind: "other",
     }),
   });
@@ -558,7 +646,7 @@ export function apply(ctx, config) {
       render: (_args, value) => [
         {
           type: "text",
-          text: `Tab ${value.tabId} → ${JSON.stringify(value.value, null, 2)}`,
+          text: `Tab ${value.tabId} 鈫?${JSON.stringify(value.value, null, 2)}`,
         },
       ],
     },
@@ -572,7 +660,7 @@ export function apply(ctx, config) {
   const keyTool = defineTool({
     name: "browser_key",
     description:
-      "Press a key in a Chrome tab — Enter to submit a form or search box, Tab to move focus, Escape to " +
+      "Press a key in a Chrome tab 鈥?Enter to submit a form or search box, Tab to move focus, Escape to " +
       "close a dialog, arrow keys to move a selection. Use browser_type first to fill the field, then this " +
       "to confirm. Named keys: Enter, Tab, Escape, Backspace, Delete, ArrowUp/Down/Left/Right, Home, End, " +
       "PageUp, PageDown, Space.",
@@ -706,7 +794,7 @@ export function apply(ctx, config) {
       schema: { type: "object", additionalProperties: true },
       render: (_args, value) => [{
         type: "text",
-        text: `Tab ${value.tabId} — ${value.chars} HTML characters${value.truncated ? ` (showing ${value.html.length})` : ""}:\n\n${value.html}`,
+        text: `Tab ${value.tabId} 鈥?${value.chars} HTML characters${value.truncated ? ` (showing ${value.html.length})` : ""}:\n\n${value.html}`,
       }],
     },
     execute: async (args) => {
@@ -715,7 +803,7 @@ export function apply(ctx, config) {
       const { text, truncated } = clip(data.value, cap);
       return { tabId: data.tabId, chars: String(data.value ?? "").length, truncated, html: text };
     },
-    presentCall: (args) => ({ card: "generic", title: `Read HTML${args.match ? ` · ${args.match}` : ""}`, kind: "other" }),
+    presentCall: (args) => ({ card: "generic", title: `Read HTML${args.match ? ` 路 ${args.match}` : ""}`, kind: "other" }),
   });
 
   const activateTool = defineTool({
@@ -727,7 +815,7 @@ export function apply(ctx, config) {
       render: (_args, value) => [{ type: "text", text: `Activated tab ${value.activated}: ${value.title || "(no title)"}` }],
     },
     execute: async (args) => callBridge(endpoint, "activate", tabSelector(args), timeoutMs),
-    presentCall: (args) => ({ card: "generic", title: `Activate tab${args.match ? ` · ${args.match}` : ""}`, kind: "other" }),
+    presentCall: (args) => ({ card: "generic", title: `Activate tab${args.match ? ` 路 ${args.match}` : ""}`, kind: "other" }),
   });
 
   const closeTool = defineTool({
@@ -745,7 +833,7 @@ export function apply(ctx, config) {
       if (args.confirm !== true) throw new Error("browser_close requires confirm=true");
       return callBridge(endpoint, "close", tabSelector(args), timeoutMs);
     },
-    presentCall: (args) => ({ card: "generic", title: `Close tab${args.match ? ` · ${args.match}` : ""}`, kind: "other" }),
+    presentCall: (args) => ({ card: "generic", title: `Close tab${args.match ? ` 路 ${args.match}` : ""}`, kind: "other" }),
   });
 
   const reloadTool = defineTool({
@@ -757,7 +845,7 @@ export function apply(ctx, config) {
       render: (_args, value) => [{ type: "text", text: `Reloaded tab ${value.reloaded}.` }],
     },
     execute: async (args) => callBridge(endpoint, "reload", tabSelector(args), timeoutMs),
-    presentCall: (args) => ({ card: "generic", title: `Reload tab${args.match ? ` · ${args.match}` : ""}`, kind: "other" }),
+    presentCall: (args) => ({ card: "generic", title: `Reload tab${args.match ? ` 路 ${args.match}` : ""}`, kind: "other" }),
   });
 
   const scrollTool = defineTool({
@@ -780,7 +868,7 @@ export function apply(ctx, config) {
       const data = await callBridge(endpoint, "scroll", { ...tabSelector(args), deltaX, deltaY, x: args.x, y: args.y }, timeoutMs);
       return { tabId: data.tabId, deltaX: data.deltaX, deltaY: data.deltaY, x: data.x, y: data.y };
     },
-    presentCall: (args) => ({ card: "generic", title: `Scroll${args.match ? ` · ${args.match}` : ""}`, kind: "other" }),
+    presentCall: (args) => ({ card: "generic", title: `Scroll${args.match ? ` 路 ${args.match}` : ""}`, kind: "other" }),
   });
 
   const selectTool = defineTool({
@@ -860,7 +948,7 @@ export function apply(ctx, config) {
     name: "browser_cookies",
     description:
       "List the cookies Chrome currently holds, filtered by a domain or name substring. Values are never " +
-      "returned — only the domain, name and value length — so use this to check login/session presence, not " +
+      "returned 鈥?only the domain, name and value length 鈥?so use this to check login/session presence, not " +
       "to read secret values.",
     parameters: {
       filter: {
@@ -875,7 +963,7 @@ export function apply(ctx, config) {
           type: "text",
           text: value.total
             ? `${value.total} cookie(s) in tab ${value.tabId}:\n` +
-              value.cookies.map((c) => `${c.domain} · ${c.name} (${c.len} chars)`).join("\n")
+              value.cookies.map((c) => `${c.domain} 路 ${c.name} (${c.len} chars)`).join("\n")
             : `No cookies in tab ${value.tabId}.`,
         },
       ],
@@ -889,7 +977,7 @@ export function apply(ctx, config) {
       );
       return { tabId: data.tabId, total: data.total, cookies: data.cookies };
     },
-    presentCall: (args) => ({ card: "generic", title: `List cookies${args.filter ? ` · ${args.filter}` : ""}`, kind: "other" }),
+    presentCall: (args) => ({ card: "generic", title: `List cookies${args.filter ? ` 路 ${args.filter}` : ""}`, kind: "other" }),
   });
 
   const batchTool = defineTool({
@@ -1022,6 +1110,211 @@ export function apply(ctx, config) {
     presentCall: () => ({ card: "generic", title: "Run browser batch", kind: "other" }),
   });
 
+  const hoverTool = defineTool({
+    name: "browser_hover",
+    description:
+      "Move the real mouse over an element so hover-only UI (dropdown menus, tooltips, hover cards) opens. " +
+      "Moves in a small pattern and dwells, because a single jump is often ignored by menus that open on mouseenter.",
+    parameters: {
+      ...TAB_PARAMS,
+      ...FRAME_PARAMS,
+      ref: { type: "integer", description: "Element ref from browser_snapshot. Preferred over selector." },
+      selector: { type: "string", description: "CSS selector of the element to hover." },
+    },
+    output: {
+      schema: { type: "object", additionalProperties: true },
+      render: (_args, value) => [
+        { type: "text", text: `Hovered ${value.target} in tab ${value.tabId} at (${value.x}, ${value.y}).` },
+      ],
+    },
+    execute: async (args) => {
+      const params = { ...tabSelector(args), ...frameSelector(args) };
+      if (args.ref !== undefined) params.ref = args.ref;
+      if (args.selector !== undefined) params.selector = args.selector;
+      if (params.ref === undefined && !params.selector) {
+        throw new Error("browser_hover needs `ref` (from browser_snapshot) or `selector`");
+      }
+      const data = await callBridge(endpoint, "hover", params, timeoutMs);
+      return data;
+    },
+    presentCall: (args) => ({
+      card: "generic",
+      title: args.ref !== undefined ? `Hover ref ${args.ref}` : `Hover ${args.selector}`,
+      kind: "other",
+    }),
+  });
+
+  const contextClickTool = defineTool({
+    name: "browser_context_click",
+    description:
+      "Right-click an element to open its browser context menu (save image, copy link, inspect). " +
+      "The menu itself is Chrome UI, not page DOM, so follow up with browser_key if you need to pick an item.",
+    parameters: {
+      ...TAB_PARAMS,
+      ...FRAME_PARAMS,
+      ref: { type: "integer", description: "Element ref from browser_snapshot. Preferred over selector." },
+      selector: { type: "string", description: "CSS selector of the element to right-click." },
+    },
+    output: {
+      schema: { type: "object", additionalProperties: true },
+      render: (_args, value) => [
+        { type: "text", text: `Right-clicked ${value.target} in tab ${value.tabId} at (${value.x}, ${value.y}).` },
+      ],
+    },
+    execute: async (args) => {
+      const params = { ...tabSelector(args), ...frameSelector(args) };
+      if (args.ref !== undefined) params.ref = args.ref;
+      if (args.selector !== undefined) params.selector = args.selector;
+      if (params.ref === undefined && !params.selector) {
+        throw new Error("browser_context_click needs `ref` (from browser_snapshot) or `selector`");
+      }
+      return await callBridge(endpoint, "contextClick", params, timeoutMs);
+    },
+    presentCall: (args) => ({
+      card: "generic",
+      title: args.ref !== undefined ? `Right-click ref ${args.ref}` : `Right-click ${args.selector}`,
+      kind: "other",
+    }),
+  });
+
+  const uploadTool = defineTool({
+    name: "browser_upload",
+    description:
+      "Set the files on an <input type=file> using real local paths, which no click can do 鈥?the OS file " +
+      "dialog is outside the page. Paths must exist on this machine; the browser reads them directly.",
+    parameters: {
+      ...TAB_PARAMS,
+      ...FRAME_PARAMS,
+      files: {
+        type: "array",
+        required: true,
+        description: "Absolute paths of the files to attach.",
+        items: { type: "string" },
+      },
+      ref: { type: "integer", description: "Ref of the file input from browser_snapshot." },
+      selector: { type: "string", description: 'CSS selector of the file input, e.g. `input[type=file]`.' },
+    },
+    output: {
+      schema: { type: "object", additionalProperties: true },
+      render: (_args, value) => [
+        {
+          type: "text",
+          text: value.accepted.length
+            ? `Attached ${value.accepted.length} file(s) in tab ${value.tabId}: ${value.accepted.join(", ")}.`
+            : `Set ${value.requested} file(s) on tab ${value.tabId}; the input did not report files back.`,
+        },
+      ],
+    },
+    execute: async (args) => {
+      if (!Array.isArray(args.files) || !args.files.length) {
+        throw new Error("browser_upload needs a non-empty `files` array of absolute paths");
+      }
+      const params = { ...tabSelector(args), ...frameSelector(args), files: args.files };
+      if (args.ref !== undefined) params.ref = args.ref;
+      if (args.selector !== undefined) params.selector = args.selector;
+      if (params.ref === undefined && !params.selector) {
+        throw new Error("browser_upload needs `ref` or `selector` pointing at the file input");
+      }
+      return await callBridge(endpoint, "upload", params, timeoutMs);
+    },
+    presentCall: (args) => ({
+      card: "generic",
+      title: `Upload ${Array.isArray(args.files) ? args.files.length : 0} file(s)`,
+      kind: "other",
+    }),
+  });
+
+  const framesTool = defineTool({
+    name: "browser_frames",
+    description:
+      "List the frames in a tab (id, parent, depth, URL) so a cross-origin iframe can be targeted by " +
+      "frameId, frameUrl, or frameIndex on the other browser_* tools.",
+    parameters: { ...TAB_PARAMS },
+    output: {
+      schema: { type: "object", additionalProperties: true },
+      render: (_args, value) => [
+        {
+          type: "text",
+          text: value.frames.length
+            ? value.frames
+                .map((f) => `${f.depth === 0 ? "main" : `  ${"  ".repeat(f.depth - 1)}frame`} ${f.frameId}\n      ${f.url}`)
+                .join("\n")
+            : "No frames reported.",
+        },
+      ],
+    },
+    execute: async (args) => {
+      const data = await callBridge(endpoint, "frames", { ...tabSelector(args) }, timeoutMs);
+      return { tabId: data.tabId, frames: data.frames };
+    },
+    presentCall: () => ({ card: "generic", title: "List frames", kind: "other" }),
+  });
+
+  const dragTool = defineTool({
+    name: "browser_drag",
+    description:
+      "Drag from one point or element to another with the real mouse, moving in intermediate steps while the " +
+      "button is held 鈥?a single jump is ignored by most drag-and-drop libraries. Endpoints take either " +
+      "CSS-pixel x/y or ref/selector.",
+    parameters: {
+      ...TAB_PARAMS,
+      ...FRAME_PARAMS,
+      from: {
+        type: "object",
+        required: true,
+        description: "Start point: {x, y} or {ref} or {selector}.",
+        properties: {
+          x: { type: "number" },
+          y: { type: "number" },
+          ref: { type: "integer" },
+          selector: { type: "string" },
+        },
+      },
+      to: {
+        type: "object",
+        required: true,
+        description: "End point: {x, y} or {ref} or {selector}.",
+        properties: {
+          x: { type: "number" },
+          y: { type: "number" },
+          ref: { type: "integer" },
+          selector: { type: "string" },
+        },
+      },
+      steps: {
+        type: "integer",
+        description: "Intermediate mouse moves. Defaults to 12; more makes libraries see a smoother drag.",
+      },
+      holdMs: {
+        type: "integer",
+        description: "How long to hold the button on the target before releasing, in ms. Defaults to 60.",
+      },
+    },
+    output: {
+      schema: { type: "object", additionalProperties: true },
+      render: (_args, value) => [
+        {
+          type: "text",
+          text: `Dragged (${value.from.x}, ${value.from.y}) to (${value.to.x}, ${value.to.y}) in ${value.steps} steps.`,
+        },
+      ],
+    },
+    execute: async (args) => {
+      const from = args.from || {};
+      const to = args.to || {};
+      for (const [spec, label] of [[from, "from"], [to, "to"]]) {
+        const hasPoint = Number.isFinite(spec.x) && Number.isFinite(spec.y);
+        const hasTarget = spec.ref !== undefined || spec.selector !== undefined;
+        if (!hasPoint && !hasTarget) throw new Error(`browser_drag \`${label}\` needs x/y, ref, or selector`);
+      }
+      const params = { ...tabSelector(args), ...frameSelector(args), from, to };
+      if (args.steps !== undefined) params.steps = args.steps;
+      if (args.holdMs !== undefined) params.holdMs = args.holdMs;
+      return await callBridge(endpoint, "drag", params, Math.max(timeoutMs, 30000));
+    },
+    presentCall: () => ({ card: "generic", title: "Drag", kind: "other" }),
+  });
+
   ctx.tools.register(tabsTool);
   ctx.tools.register(snapshotTool);
   ctx.tools.register(textTool);
@@ -1043,4 +1336,9 @@ export function apply(ctx, config) {
   ctx.tools.register(clickAtTool);
   ctx.tools.register(batchTool);
   ctx.tools.register(cookiesTool);
+  ctx.tools.register(hoverTool);
+  ctx.tools.register(contextClickTool);
+  ctx.tools.register(uploadTool);
+  ctx.tools.register(framesTool);
+  ctx.tools.register(dragTool);
 }

@@ -10,6 +10,7 @@ import json
 import os
 import queue
 import re
+import sys
 import threading
 import time
 import uuid
@@ -18,15 +19,60 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 PORT = 9231
-VERSION = "0.2.0"
-DEPLOYMENT = os.environ.get("DSH_AGENT_BRIDGE_DEPLOYMENT", "source")
-TOKEN_FILE = Path(os.environ.get("DSH_AGENT_BRIDGE_TOKEN_FILE", "") or Path(__file__).resolve().with_name("bridge-token.txt"))
-try:
-    TOKEN = TOKEN_FILE.read_text(encoding="ascii").strip()
-except OSError as exc:
-    raise RuntimeError(f"missing local bridge token file: {TOKEN_FILE}") from exc
-if len(TOKEN) < 40:
-    raise RuntimeError("bridge-token.txt must contain a random token of at least 40 characters")
+VERSION = "0.3.0"
+_HERE = Path(__file__).resolve().parent
+
+
+def _deployment_name():
+    """Label for /health diagnostics: env var, else deployment.txt, else source."""
+    env = os.environ.get("DSH_AGENT_BRIDGE_DEPLOYMENT", "").strip()
+    if env:
+        return env
+    try:
+        label = (_HERE / "deployment.txt").read_text(encoding="utf-8").strip()
+        return label or "source"
+    except OSError:
+        return "source"
+
+
+DEPLOYMENT = _deployment_name()
+
+
+def _token_candidates():
+    """Token search order; keeps one deployment layout working on all platforms."""
+    out = []
+    env = os.environ.get("DSH_AGENT_BRIDGE_TOKEN_FILE", "").strip()
+    if env:
+        out.append(Path(env))
+    out.append(_HERE / "bridge-token.txt")
+    # full deployment: relay lives in chrome-cdp/agent-bridge/, token also at package root
+    out.append(_HERE.parent.parent / "bridge-token.txt")
+    config_home = os.environ.get("XDG_CONFIG_HOME") or (
+        str(Path.home() / ".config") if Path.home() else ""
+    )
+    if config_home:
+        out.append(Path(config_home) / "dsh-agent-bridge" / "bridge-token.txt")
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app:
+        out.append(Path(local_app) / "dsh-agent-bridge" / "bridge-token.txt")
+    return out
+
+
+def _load_token():
+    tried = []
+    for path in _token_candidates():
+        try:
+            value = path.read_text(encoding="utf-8").strip()
+        except OSError:
+            tried.append(str(path))
+            continue
+        if len(value) < 40:
+            raise RuntimeError(f"bridge token file is too short: {path}")
+        return value
+    raise RuntimeError("missing local bridge token file; looked in: " + ", ".join(tried))
+
+
+TOKEN = _load_token()
 _EXTENSION_ORIGIN = re.compile(r"^chrome-extension://[a-p]{32}$")
 _pending = queue.Queue()
 _results = {}
@@ -42,15 +88,26 @@ class Handler(BaseHTTPRequestHandler):
 
     def _json(self, obj, code=200):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        origin = self.headers.get("Origin")
-        if origin and _EXTENSION_ORIGIN.fullmatch(origin):
-            self.send_header("Access-Control-Allow-Origin", origin)
-            self.send_header("Vary", "Origin")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            origin = self.headers.get("Origin")
+            if origin and _EXTENSION_ORIGIN.fullmatch(origin):
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            # The long-poll client (extension worker) often drops idle sockets;
+            # a write to that dead socket is expected and not an error.
+            self.close_connection = True
+
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
 
     def _body(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -163,7 +220,21 @@ class Handler(BaseHTTPRequestHandler):
         return self._json({"ok": False, "error": "not found"}, 404)
 
 
+class BridgeServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return  # idle long-poll sockets closing is normal
+        super().handle_error(request, client_address)
+
+
 if __name__ == "__main__":
-    srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    srv = BridgeServer(("127.0.0.1", PORT), Handler)
     print(f"agent bridge listening on http://127.0.0.1:{PORT}", flush=True)
-    srv.serve_forever()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
