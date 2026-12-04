@@ -231,6 +231,7 @@ async function targetBox(tabId, frame, p) {
     }
     return box;
   }
+  await send(tabId, "DOM.getDocument", { depth: 0 });
   const owner = await send(tabId, "DOM.getFrameOwner", { frameId: fid });
   if (!owner || !owner.nodeId) throw new Error("frame owner element not found");
   await send(tabId, "DOM.requestChildNodes", { nodeId: owner.nodeId, pierce: true, depth: 2 });
