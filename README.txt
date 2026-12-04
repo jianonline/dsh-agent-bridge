@@ -1,4 +1,4 @@
-DSH Agent Bridge 0.3.0 / Chrome extension 1.2.0 / relay 0.3.0
+DSH Agent Bridge 0.4.0 / Chrome extension 1.3.0 / relay 0.4.0
 =============================================================
 
 A local-only bridge that lets a DSH agent drive tabs in your own Chrome, using

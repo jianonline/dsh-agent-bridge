@@ -19,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 PORT = 9231
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 _HERE = Path(__file__).resolve().parent
 
 

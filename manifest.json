@@ -1,11 +1,18 @@
 {
-  "manifest_version": 3,
-  "name": "DSH Agent Bridge",
-  "version": "1.2.0",
-  "description": "Local-only bridge that lets the DSH agent drive tabs in this browser via the debugger API.",
-  "permissions": ["debugger", "tabs", "scripting", "alarms"],
-  "host_permissions": ["http://127.0.0.1:9231/*"],
-  "background": {
-    "service_worker": "chrome-cdp/agent-bridge/extension/background.js"
-  }
+    "manifest_version":  3,
+    "name":  "DSH Agent Bridge",
+    "version":  "1.3.0",
+    "description":  "Local-only bridge that lets the DSH agent drive tabs in this browser via the debugger API.",
+    "permissions":  [
+                        "debugger",
+                        "tabs",
+                        "scripting",
+                        "alarms"
+                    ],
+    "host_permissions":  [
+                             "http://127.0.0.1:9231/*"
+                         ],
+    "background":  {
+                       "service_worker":  "chrome-cdp/agent-bridge/extension/background.js"
+                   }
 }

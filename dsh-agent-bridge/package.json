@@ -1,19 +1,19 @@
 {
-  "name": "dsh-agent-bridge",
-  "version": "0.3.0",
-  "private": true,
-  "type": "module",
-  "main": "lib/index.js",
-  "exports": {
-    ".": "./lib/index.js"
-  },
-  "dsh": {
-    "bundle": {
-      "patch": "./cordis.patch.yml"
-    }
-  },
-  "peerDependencies": {
-    "@deepseek-ai/dsh-tools": "*",
-    "@deepseek-ai/schemastery": "*"
-  }
+    "name":  "dsh-agent-bridge",
+    "version":  "0.4.0",
+    "private":  true,
+    "type":  "module",
+    "main":  "lib/index.js",
+    "exports":  {
+                    ".":  "./lib/index.js"
+                },
+    "dsh":  {
+                "bundle":  {
+                               "patch":  "./cordis.patch.yml"
+                           }
+            },
+    "peerDependencies":  {
+                             "@deepseek-ai/dsh-tools":  "*",
+                             "@deepseek-ai/schemastery":  "*"
+                         }
 }
