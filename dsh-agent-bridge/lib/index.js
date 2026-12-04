@@ -1,0 +1,871 @@
+/**
+ * dsh-agent-bridge — model-facing tools over the local DSH Agent Bridge.
+ *
+ * The bridge is a Chrome extension (chrome.debugger == CDP on the user's own
+ * tabs) plus a loopback relay on 127.0.0.1:9231. This plugin only owns the
+ * model-facing schemas, argument validation, result shaping and presentation;
+ * every action is a JSON POST to the relay.
+ *
+ * @module dsh-agent-bridge
+ */
+import z from "@deepseek-ai/schemastery";
+import { defineTool } from "@deepseek-ai/dsh-tools";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
+
+/** Cordis plugin name used by loader diagnostics. */
+export const name = "agent-bridge";
+
+/** Services required to register tools. */
+export const inject = ["tools"];
+
+/** Deployment configuration: relay address and the per-call wait budget. */
+export const Config = z.object({
+  endpoint: z.string().default("http://127.0.0.1:9231"),
+  timeoutMs: z.number().default(60000),
+});
+
+/** Default cap on characters returned by a page read. */
+const DEFAULT_TEXT_MAX = 20000;
+
+/** Default budget for `browser_wait_for`. */
+const DEFAULT_WAIT_MS = 15000;
+
+/** Poll interval while waiting for a page condition. */
+const WAIT_POLL_MS = 300;
+
+/** Shared machine-local token; never printed in tool results. */
+const DEFAULT_TOKEN_FILE = "D:\\Program Files\\soft\\DSH-Agent-Bridge\\chrome-cdp\\agent-bridge\\bridge-token.txt";
+const TOKEN_FILE = process.env.DSH_AGENT_BRIDGE_TOKEN_FILE || DEFAULT_TOKEN_FILE;
+let bridgeTokenPromise;
+
+async function getBridgeToken() {
+  if (!bridgeTokenPromise) {
+    bridgeTokenPromise = readFile(TOKEN_FILE, "utf8")
+      .then((value) => {
+        const token = value.trim();
+        if (token.length < 40) throw new Error("local token is missing or invalid");
+        return token;
+      })
+      .catch((error) => {
+        bridgeTokenPromise = null;
+        throw new Error(`browser bridge: cannot read local auth token: ${error.message}`);
+      });
+  }
+  return bridgeTokenPromise;
+}
+
+/** Default cap on elements listed by `browser_snapshot`. */
+const DEFAULT_SNAP_MAX = 150;
+
+/**
+ * Virtual key codes for the keys a form flow actually needs. The extension
+ * forwards `windowsVirtualKeyCode`, which is what makes Enter submit instead of
+ * only firing a keydown listener.
+ */
+const KEY_MAP = {
+  Enter: { code: "Enter", vk: 13 },
+  Tab: { code: "Tab", vk: 9 },
+  Escape: { code: "Escape", vk: 27 },
+  Backspace: { code: "Backspace", vk: 8 },
+  Delete: { code: "Delete", vk: 46 },
+  ArrowUp: { code: "ArrowUp", vk: 38 },
+  ArrowDown: { code: "ArrowDown", vk: 40 },
+  ArrowLeft: { code: "ArrowLeft", vk: 37 },
+  ArrowRight: { code: "ArrowRight", vk: 39 },
+  Home: { code: "Home", vk: 36 },
+  End: { code: "End", vk: 35 },
+  PageUp: { code: "PageUp", vk: 33 },
+  PageDown: { code: "PageDown", vk: 34 },
+  Space: { code: "Space", vk: 32 },
+};
+
+/** Resolve a named key to the CDP key/code/vk triple. */
+function resolveKey(name) {
+  const known = KEY_MAP[name];
+  if (known) return { key: name, code: known.code, vk: known.vk };
+  if (name.length === 1) {
+    const upper = name.toUpperCase();
+    return { key: name, code: /[a-zA-Z]/.test(upper) ? `Key${upper}` : name, vk: upper.charCodeAt(0) };
+  }
+  return { key: name, code: name, vk: undefined };
+}
+
+/** Sleep helper for polling. */
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * POST one action to the relay and unwrap its answer.
+ *
+ * @param endpoint - relay base URL, e.g. `http://127.0.0.1:9231`.
+ * @param action - one of the extension's actions (`tabs`, `text`, `click`, ...).
+ * @param params - action parameters.
+ * @param timeoutMs - how long the agent waits for the extension to answer.
+ * @returns the action's data payload.
+ */
+async function callBridge(endpoint, action, params, timeoutMs) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const token = await getBridgeToken();
+    const res = await fetch(`${endpoint}/cmd`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        action,
+        params: params ?? {},
+        wait: Math.max(1, Math.round(timeoutMs / 1000) - 2),
+      }),
+      signal: ctrl.signal,
+    });
+    const body = await res.json();
+    if (!body || body.ok !== true) {
+      throw new Error(`browser bridge: ${(body && body.error) || "unknown error"}`);
+    }
+    return body.data;
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      throw new Error(
+        `browser bridge: no answer within ${timeoutMs}ms. Is Chrome open with the extension loaded?`,
+      );
+    }
+    const text = String((err && err.message) || err);
+    if (/ECONNREFUSED|fetch failed/i.test(text)) {
+      throw new Error(
+        `browser bridge: cannot reach ${endpoint}. Start the relay first: ` +
+          `python D:\\codex\\chrome-cdp\\agent-bridge\\server.py`,
+      );
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Build the tab selector shared by every tab-scoped tool. Absent selectors mean
+ * "the active tab", which is what the extension falls back to.
+ *
+ * @param args - model-supplied tool arguments.
+ * @returns the selector fields, omitting absent ones.
+ */
+function tabSelector(args) {
+  const out = {};
+  if (args.tabId !== undefined) out.tabId = args.tabId;
+  if (args.match !== undefined) out.match = args.match;
+  if (args.index !== undefined) out.index = args.index;
+  return out;
+}
+
+/** Shared parameters for tab-scoped tools. */
+const TAB_PARAMS = {
+  tabId: {
+    type: "integer",
+    description: "Chrome tab id from browser_tabs. Omit to use the active tab.",
+  },
+  match: {
+    type: "string",
+    description: "Match a tab by title or URL substring when the id is unknown.",
+  },
+};
+
+/**
+ * Clip a long string without splitting a surrogate pair.
+ *
+ * @param value - the page text.
+ * @param max - character budget.
+ * @returns the clipped text plus whether anything was dropped.
+ */
+function clip(value, max) {
+  const text = String(value ?? "");
+  if (text.length <= max) return { text, truncated: false };
+  let end = max;
+  const code = text.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  return { text: text.slice(0, end), truncated: true };
+}
+
+/**
+ * Register every browser tool on `ctx.tools`.
+ *
+ * @param ctx - registrant context carrying the tool registry.
+ * @param config - resolved deployment configuration.
+ * @returns when the plugin is ready.
+ */
+export function apply(ctx, config) {
+  const endpoint = config.endpoint;
+  const timeoutMs = config.timeoutMs;
+
+  const tabsTool = defineTool({
+    name: "browser_tabs",
+    description:
+      "List the tabs in the user's Chrome. Returns index, tab id, title, URL and which tab is active. " +
+      "Call this first whenever you need a tab id for another browser_* tool.",
+    parameters: {},
+    output: {
+      schema: { type: "object", additionalProperties: true },
+      render: (_args, value) => [
+        {
+          type: "text",
+          text: value.tabs.length
+            ? value.tabs
+                .map(
+                  (t) =>
+                    `${t.index}. [${t.id}] ${t.active ? "*" : " "} ${t.title || "(no title)"} — ${t.url}`,
+                )
+                .join("\n")
+            : "No tabs are reachable in Chrome.",
+        },
+      ],
+    },
+    execute: async () => {
+      const tabs = await callBridge(endpoint, "tabs", {}, timeoutMs);
+      return { tabs };
+    },
+    presentCall: () => ({ card: "generic", title: "List Chrome tabs", kind: "other" }),
+  });
+
+  const textTool = defineTool({
+    name: "browser_text",
+    description:
+      "Read the visible text of a Chrome tab (document.body.innerText). This is the cheapest way to " +
+      "read a page the user already has open — including pages behind their login.",
+    parameters: {
+      ...TAB_PARAMS,
+      maxChars: {
+        type: "integer",
+        description: `Character cap for the returned text. Defaults to ${DEFAULT_TEXT_MAX}.`,
+      },
+    },
+    output: {
+      schema: { type: "object", additionalProperties: true },
+      render: (_args, value) => [
+        {
+          type: "text",
+          text:
+            `Tab ${value.tabId} — ${value.chars} characters` +
+            (value.truncated ? ` (showing the first ${value.text.length})` : "") +
+            `:\n\n${value.text}`,
+        },
+      ],
+    },
+    execute: async (args) => {
+      const data = await callBridge(endpoint, "text", tabSelector(args), timeoutMs);
+      const cap = Number.isInteger(args.maxChars) && args.maxChars > 0 ? args.maxChars : DEFAULT_TEXT_MAX;
+      const { text, truncated } = clip(data.value, cap);
+      return { tabId: data.tabId, chars: String(data.value ?? "").length, truncated, text };
+    },
+    presentCall: (args) => ({
+      card: "generic",
+      title: `Read page text${args.match ? ` · ${args.match}` : ""}`,
+      kind: "other",
+    }),
+  });
+
+  const snapshotTool = defineTool({
+    name: "browser_snapshot",
+    description:
+      "Take a semantic snapshot of a Chrome tab: every visible interactive element — links, buttons, inputs, " +
+      "selects and custom role=... widgets — numbered with a [ref]. Call this before acting on a page you have " +
+      "not looked at, then pass that number to browser_click or browser_type as ref. A ref tracks the element " +
+      "itself, not a CSS path, so it survives re-renders and re-ordering and goes stale only when the page " +
+      "navigates — take a new snapshot then. Prefer ref over guessing a CSS selector.",
+    parameters: {
+      ...TAB_PARAMS,
+      text: {
+        type: "boolean",
+        description:
+          "Also list headings, labels and table headers as context. Costs tokens; use it to understand page " +
+          "structure rather than for plain clicks. Defaults to false.",
+      },
+      max: {
+        type: "integer",
+        description: `Cap on listed elements. Defaults to ${DEFAULT_SNAP_MAX}.`,
+      },
+      filter: {
+        type: "string",
+        description:
+          "Only list elements whose name, href, selector or kind contains this text (case-insensitive). " +
+          "Useful on long pages when you already know what you are looking for, e.g. \"登录\".",
+      },
+    },
+    output: {
+      schema: { type: "object", additionalProperties: true },
+      render: (_args, value) => {
+        const lines = value.nodes.map((n) => {
+          const bits = [`[${n.ref}] ${n.kind}`];
+          if (n.name) bits.push(JSON.stringify(n.name));
+          if (n.value) bits.push(`value=${JSON.stringify(n.value)}`);
+          if (n.href) bits.push(`→ ${n.href}`);
+          if (n.checked) bits.push("checked");
+          if (n.readonly) bits.push("readonly");
+          if (n.disabled) bits.push("disabled");
+          if (n.expanded) bits.push("expanded");
+          if (n.selector) bits.push(`{${n.selector}}`);
+          return bits.join(" ");
+        });
+        const summary = [
+          `${value.total} element(s)`,
+          value.truncated ? `showing the first ${value.count}` : null,
+          value.filtered ? `${value.filtered} hidden by filter` : null,
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        const notes = [];
+        if (value.iframes) notes.push(`${value.iframes} iframe(s) not listed (cross-frame is unsupported)`);
+        if (!value.refs) notes.push("refs are not addressable here — fall back to selector");
+        const tail = value.nodes.length
+          ? "Act with browser_click / browser_type using ref: <number>."
+          : "Nothing matched — try browser_text or widen the filter.";
+        const contextLines = (value.context || []).map((item) => `${item.kind}: ${item.text}`);
+        const text = [
+          `Tab ${value.tabId} — ${value.title || "(no title)"}`,
+          value.url,
+          summary,
+          ...(notes.length ? [notes.join(" · ")] : []),
+          "",
+          ...lines,
+          ...(contextLines.length ? ["", "Page context:", ...contextLines] : []),
+          "",
+          tail,
+        ].join("\n");
+        return [{ type: "text", text }];
+      },
+    },
+    execute: async (args) => {
+      const cap = Number.isInteger(args.max) && args.max > 0 ? args.max : DEFAULT_SNAP_MAX;
+      const data = await callBridge(
+        endpoint,
+        "snapshot",
+        { ...tabSelector(args), max: cap, text: args.text === true },
+        timeoutMs,
+      );
+      let nodes = Array.isArray(data.nodes) ? data.nodes : [];
+      let filtered = 0;
+      if (args.filter) {
+        const needle = String(args.filter).toLowerCase();
+        const keep = nodes.filter((n) =>
+          [n.name, n.href, n.selector, n.kind].some((field) =>
+            String(field ?? "").toLowerCase().includes(needle),
+          ),
+        );
+        filtered = nodes.length - keep.length;
+        nodes = keep;
+      }
+      return {
+        tabId: data.tabId,
+        url: data.url,
+        title: data.title,
+        total: data.total,
+        count: nodes.length,
+        truncated: data.truncated === true,
+        iframes: data.iframes || 0,
+        refs: data.refs === true,
+        filtered,
+        nodes,
+        context: args.text === true && Array.isArray(data.context) ? data.context.slice(0, 80) : [],
+      };
+    },
+    presentCall: (args) => ({
+      card: "generic",
+      title: `Snapshot${args.filter ? ` · ${args.filter}` : ""}`,
+      kind: "other",
+    }),
+  });
+
+  const clickTool = defineTool({
+    name: "browser_click",
+    description:
+      "Click an element in a Chrome tab — by `ref` from browser_snapshot (preferred) or by CSS `selector`. " +
+      "The element is scrolled into view and the click is a real mouse press at its center, so framework " +
+      "handlers and links behave normally. Refs survive re-renders; if the page navigates the ref goes stale " +
+      "and you should take a new snapshot.",
+    parameters: {
+      ...TAB_PARAMS,
+      ref: {
+        type: "integer",
+        description: "Element ref from browser_snapshot. Preferred over selector.",
+      },
+      selector: {
+        type: "string",
+        description: "CSS selector of the element to click, for when no ref is available.",
+      },
+    },
+    output: {
+      schema: { type: "object", additionalProperties: true },
+      render: (_args, value) => [
+        {
+          type: "text",
+          text: `Clicked ${value.clicked} in tab ${value.tabId} at (${value.x}, ${value.y}).`,
+        },
+      ],
+    },
+    execute: async (args) => {
+      const params = { ...tabSelector(args) };
+      if (args.ref !== undefined) params.ref = args.ref;
+      if (args.selector !== undefined) params.selector = args.selector;
+      if (params.ref === undefined && !params.selector) {
+        throw new Error("browser_click needs `ref` (from browser_snapshot) or `selector`");
+      }
+      const data = await callBridge(endpoint, "click", params, timeoutMs);
+      return { tabId: data.tabId, clicked: data.clicked, x: data.x, y: data.y };
+    },
+    presentCall: (args) => ({
+      card: "generic",
+      title: args.ref !== undefined ? `Click ref ${args.ref}` : `Click ${args.selector}`,
+      kind: "other",
+    }),
+  });
+
+  const typeTool = defineTool({
+    name: "browser_type",
+    description:
+      "Type text into a Chrome tab. With a `ref` (from browser_snapshot) or a `selector` the element is " +
+      "focused and its current text selected first; without either, text goes to the element that already has " +
+      "focus. Uses a real insertText, so IME-free typing lands exactly as typed.",
+    parameters: {
+      ...TAB_PARAMS,
+      text: {
+        type: "string",
+        required: true,
+        description: "The text to insert.",
+      },
+      ref: {
+        type: "integer",
+        description: "Element ref from browser_snapshot. Preferred over selector.",
+      },
+      selector: {
+        type: "string",
+        description: "CSS selector of the input to focus before typing.",
+      },
+    },
+    output: {
+      schema: { type: "object", additionalProperties: true },
+      render: (_args, value) => [
+        { type: "text", text: `Typed ${value.typed} characters into tab ${value.tabId}.` },
+      ],
+    },
+    execute: async (args) => {
+      const params = { ...tabSelector(args), text: args.text };
+      if (args.ref !== undefined) params.ref = args.ref;
+      if (args.selector !== undefined) params.selector = args.selector;
+      const data = await callBridge(endpoint, "type", params, timeoutMs);
+      return { tabId: data.tabId, typed: data.typed };
+    },
+    presentCall: (args) => ({
+      card: "generic",
+      title: `Type into ${args.ref !== undefined ? `ref ${args.ref}` : args.selector || "focused element"}`,
+      kind: "other",
+    }),
+  });
+
+  const shotTool = defineTool({
+    name: "browser_shot",
+    description:
+      "Screenshot a Chrome tab and save it as a PNG on disk; returns the file path so it can be shown " +
+      "or read back. Use full: true for the whole scrollable page.",
+    parameters: {
+      ...TAB_PARAMS,
+      full: {
+        type: "boolean",
+        description: "Capture beyond the viewport (whole page). Defaults to false.",
+      },
+      path: {
+        type: "string",
+        description: "Optional output directory. Defaults to .agent-bridge under the working directory.",
+      },
+    },
+    output: {
+      schema: { type: "object", additionalProperties: true },
+      render: (_args, value) => [
+        { type: "text", text: `Screenshot saved: ${value.path} (${value.bytes} bytes); viewport ${value.viewportWidth}×${value.viewportHeight} CSS px at device scale ${value.deviceScaleFactor}.` },
+      ],
+    },
+    execute: async (args) => {
+      const data = await callBridge(
+        endpoint,
+        "shot",
+        { ...tabSelector(args), full: args.full === true },
+        timeoutMs,
+      );
+      const dir = args.path ? resolve(args.path) : join(process.cwd(), ".agent-bridge");
+      await mkdir(dir, { recursive: true });
+      const file = join(dir, `shot-${Date.now()}.png`);
+      const bytes = Buffer.from(String(data.data || ""), "base64");
+      await writeFile(file, bytes);
+      return {
+        tabId: data.tabId,
+        path: file,
+        bytes: bytes.length,
+        viewportWidth: data.viewportWidth,
+        viewportHeight: data.viewportHeight,
+        deviceScaleFactor: data.deviceScaleFactor,
+      };
+    },
+    presentCall: (args) => ({
+      card: "generic",
+      title: `Screenshot${args.full ? " (full page)" : ""}`,
+      kind: "other",
+    }),
+  });
+
+  const gotoTool = defineTool({
+    name: "browser_goto",
+    description: "Navigate a Chrome tab to a URL, reusing the tab the user already has rather than opening a new one.",
+    parameters: {
+      ...TAB_PARAMS,
+      url: { type: "string", required: true, description: "Absolute URL to load." },
+    },
+    output: {
+      schema: { type: "object", additionalProperties: true },
+      render: (_args, value) => [
+        { type: "text", text: `Tab ${value.id} is loading ${value.url}` },
+      ],
+    },
+    execute: async (args) => {
+      const data = await callBridge(endpoint, "goto", { ...tabSelector(args), url: args.url }, timeoutMs);
+      return { id: data.id, url: data.url };
+    },
+    presentCall: (args) => ({ card: "generic", title: `Open ${args.url}`, kind: "other" }),
+  });
+
+  const evalTool = defineTool({
+    name: "browser_eval",
+    description:
+      "Evaluate a JavaScript expression in a Chrome tab and return its JSON-serializable value. " +
+      "Await promises, and use it for reading page state that innerText does not expose.",
+    parameters: {
+      ...TAB_PARAMS,
+      expr: {
+        type: "string",
+        required: true,
+        description: "Expression evaluated in the page (top-level await is allowed).",
+      },
+    },
+    output: {
+      schema: { type: "object", additionalProperties: true },
+      render: (_args, value) => [
+        {
+          type: "text",
+          text: `Tab ${value.tabId} → ${JSON.stringify(value.value, null, 2)}`,
+        },
+      ],
+    },
+    execute: async (args) => {
+      const data = await callBridge(endpoint, "eval", { ...tabSelector(args), expr: args.expr }, timeoutMs);
+      return { tabId: data.tabId, value: data.value };
+    },
+    presentCall: () => ({ card: "generic", title: "Evaluate in page", kind: "other" }),
+  });
+
+  const keyTool = defineTool({
+    name: "browser_key",
+    description:
+      "Press a key in a Chrome tab — Enter to submit a form or search box, Tab to move focus, Escape to " +
+      "close a dialog, arrow keys to move a selection. Use browser_type first to fill the field, then this " +
+      "to confirm. Named keys: Enter, Tab, Escape, Backspace, Delete, ArrowUp/Down/Left/Right, Home, End, " +
+      "PageUp, PageDown, Space.",
+    parameters: {
+      ...TAB_PARAMS,
+      key: {
+        type: "string",
+        required: true,
+        description: "Key name (Enter, Tab, Escape, ArrowDown, ...) or a single character.",
+      },
+    },
+    output: {
+      schema: { type: "object", additionalProperties: true },
+      render: (_args, value) => [
+        { type: "text", text: `Pressed ${value.key} in tab ${value.tabId}.` },
+      ],
+    },
+    execute: async (args) => {
+      const resolved = resolveKey(String(args.key));
+      const params = { ...tabSelector(args), key: resolved.key, code: resolved.code };
+      if (resolved.vk !== undefined) params.vk = resolved.vk;
+      const data = await callBridge(endpoint, "key", params, timeoutMs);
+      return { tabId: data.tabId, key: data.key };
+    },
+    presentCall: (args) => ({ card: "generic", title: `Press ${args.key}`, kind: "other" }),
+  });
+
+  const openTool = defineTool({
+    name: "browser_open",
+    description:
+      "Open a NEW tab in Chrome and return its tab id. Prefer browser_goto when the user already has the " +
+      "site open; use this to start a separate task without disturbing the tab they are reading.",
+    parameters: {
+      url: { type: "string", required: true, description: "Absolute URL to open." },
+      active: {
+        type: "boolean",
+        description: "Bring the new tab to the front. Defaults to true; pass false to work in the background.",
+      },
+    },
+    output: {
+      schema: { type: "object", additionalProperties: true },
+      render: (_args, value) => [
+        { type: "text", text: `Opened tab ${value.id}: ${value.url}` },
+      ],
+    },
+    execute: async (args) => {
+      const data = await callBridge(
+        endpoint,
+        "open",
+        { url: args.url, active: args.active !== false },
+        timeoutMs,
+      );
+      return { id: data.id, url: data.url };
+    },
+    presentCall: (args) => ({ card: "generic", title: `Open ${args.url}`, kind: "other" }),
+  });
+
+  const waitForTool = defineTool({
+    name: "browser_wait_for",
+    description:
+      "Wait until the supplied CSS selector, visible text, URL substring, and/or JavaScript state expression " +
+      "matches. When multiple conditions are supplied, all must match. Returns met:false on timeout.",
+    parameters: {
+      ...TAB_PARAMS,
+      selector: {
+        type: "string",
+        description: "CSS selector that must resolve to an element.",
+      },
+      text: {
+        type: "string",
+        description: "Substring that must appear in the page's visible text.",
+      },
+      url: {
+        type: "string",
+        description: "URL substring that must appear in location.href.",
+      },
+      expression: {
+        type: "string",
+        description: "JavaScript expression that must evaluate truthy; supports a Promise result.",
+      },
+      timeoutMs: {
+        type: "integer",
+        description: `How long to wait before giving up. Defaults to ${DEFAULT_WAIT_MS}ms.`,
+      },
+    },
+    output: {
+      schema: { type: "object", additionalProperties: true },
+      render: (_args, value) => [
+        {
+          type: "text",
+          text: value.met
+            ? `Condition met after ${value.waitedMs}ms in tab ${value.tabId}.`
+            : `Condition never became true within ${value.waitedMs}ms in tab ${value.tabId}.`,
+        },
+      ],
+    },
+    timeoutMs: 180000,
+    execute: async (args) => {
+      const checks = [];
+      if (args.selector) checks.push(`!!document.querySelector(${JSON.stringify(args.selector)})`);
+      if (args.text) checks.push(`!!document.body && document.body.innerText.includes(${JSON.stringify(args.text)})`);
+      if (args.url) checks.push(`location.href.includes(${JSON.stringify(args.url)})`);
+      if (args.expression) checks.push(`Boolean(await (${args.expression}))`);
+      if (!checks.length) throw new Error("browser_wait_for needs selector, text, url, or expression");
+      const budget = Number.isInteger(args.timeoutMs) && args.timeoutMs > 0 ? args.timeoutMs : DEFAULT_WAIT_MS;
+      const expr = `(async () => { try { return ${checks.join(" && ")}; } catch (_) { return false; } })()`;
+      const started = Date.now();
+      const deadline = started + budget;
+      let tabId;
+      while (Date.now() < deadline) {
+        const data = await callBridge(endpoint, "eval", { ...tabSelector(args), expr }, timeoutMs);
+        tabId = data.tabId;
+        if (data.value === true) {
+          return { tabId, met: true, waitedMs: Date.now() - started };
+        }
+        await sleep(WAIT_POLL_MS);
+      }
+      return { tabId, met: false, waitedMs: Date.now() - started };
+    },
+    presentCall: (args) => ({
+      card: "generic",
+      title: `Wait for ${args.selector || args.text || args.url || "page state"}`,
+      kind: "other",
+    }),
+  });
+
+  const htmlTool = defineTool({
+    name: "browser_html",
+    description: "Read the rendered HTML of a Chrome tab. The result is capped; use this when page structure matters.",
+    parameters: {
+      ...TAB_PARAMS,
+      maxChars: { type: "integer", description: "Character cap. Defaults to 20000." },
+    },
+    output: {
+      schema: { type: "object", additionalProperties: true },
+      render: (_args, value) => [{
+        type: "text",
+        text: `Tab ${value.tabId} — ${value.chars} HTML characters${value.truncated ? ` (showing ${value.html.length})` : ""}:\n\n${value.html}`,
+      }],
+    },
+    execute: async (args) => {
+      const cap = Number.isInteger(args.maxChars) && args.maxChars > 0 ? args.maxChars : DEFAULT_TEXT_MAX;
+      const data = await callBridge(endpoint, "html", { ...tabSelector(args), max: cap }, timeoutMs);
+      const { text, truncated } = clip(data.value, cap);
+      return { tabId: data.tabId, chars: String(data.value ?? "").length, truncated, html: text };
+    },
+    presentCall: (args) => ({ card: "generic", title: `Read HTML${args.match ? ` · ${args.match}` : ""}`, kind: "other" }),
+  });
+
+  const activateTool = defineTool({
+    name: "browser_activate",
+    description: "Bring a Chrome tab to the foreground by tab id or title/URL substring.",
+    parameters: { ...TAB_PARAMS },
+    output: {
+      schema: { type: "object", additionalProperties: true },
+      render: (_args, value) => [{ type: "text", text: `Activated tab ${value.activated}: ${value.title || "(no title)"}` }],
+    },
+    execute: async (args) => callBridge(endpoint, "activate", tabSelector(args), timeoutMs),
+    presentCall: (args) => ({ card: "generic", title: `Activate tab${args.match ? ` · ${args.match}` : ""}`, kind: "other" }),
+  });
+
+  const closeTool = defineTool({
+    name: "browser_close",
+    description: "Close a Chrome tab. This is destructive; set confirm=true only when the user requested closing that tab.",
+    parameters: {
+      ...TAB_PARAMS,
+      confirm: { type: "boolean", required: true, description: "Must be true to close the selected tab." },
+    },
+    output: {
+      schema: { type: "object", additionalProperties: true },
+      render: (_args, value) => [{ type: "text", text: `Closed tab ${value.closed}.` }],
+    },
+    execute: async (args) => {
+      if (args.confirm !== true) throw new Error("browser_close requires confirm=true");
+      return callBridge(endpoint, "close", tabSelector(args), timeoutMs);
+    },
+    presentCall: (args) => ({ card: "generic", title: `Close tab${args.match ? ` · ${args.match}` : ""}`, kind: "other" }),
+  });
+
+  const reloadTool = defineTool({
+    name: "browser_reload",
+    description: "Reload a Chrome tab by tab id or title/URL substring.",
+    parameters: { ...TAB_PARAMS },
+    output: {
+      schema: { type: "object", additionalProperties: true },
+      render: (_args, value) => [{ type: "text", text: `Reloaded tab ${value.reloaded}.` }],
+    },
+    execute: async (args) => callBridge(endpoint, "reload", tabSelector(args), timeoutMs),
+    presentCall: (args) => ({ card: "generic", title: `Reload tab${args.match ? ` · ${args.match}` : ""}`, kind: "other" }),
+  });
+
+  const scrollTool = defineTool({
+    name: "browser_scroll",
+    description: "Scroll a Chrome tab by signed pixel deltas. Defaults to 500 CSS pixels down; x/y target a viewport point.",
+    parameters: {
+      ...TAB_PARAMS,
+      deltaY: { type: "number", description: "Vertical wheel delta in CSS pixels; positive scrolls down." },
+      deltaX: { type: "number", description: "Horizontal wheel delta in CSS pixels." },
+      x: { type: "number", description: "Viewport x coordinate; defaults to the center." },
+      y: { type: "number", description: "Viewport y coordinate; defaults to the center." },
+    },
+    output: {
+      schema: { type: "object", additionalProperties: true },
+      render: (_args, value) => [{ type: "text", text: `Scrolled tab ${value.tabId} by (${value.deltaX}, ${value.deltaY}) at (${value.x}, ${value.y}).` }],
+    },
+    execute: async (args) => {
+      const deltaX = Number.isFinite(args.deltaX) ? Math.max(-5000, Math.min(5000, args.deltaX)) : 0;
+      const deltaY = Number.isFinite(args.deltaY) ? Math.max(-5000, Math.min(5000, args.deltaY)) : 500;
+      const data = await callBridge(endpoint, "scroll", { ...tabSelector(args), deltaX, deltaY, x: args.x, y: args.y }, timeoutMs);
+      return { tabId: data.tabId, deltaX: data.deltaX, deltaY: data.deltaY, x: data.x, y: data.y };
+    },
+    presentCall: (args) => ({ card: "generic", title: `Scroll${args.match ? ` · ${args.match}` : ""}`, kind: "other" }),
+  });
+
+  const selectTool = defineTool({
+    name: "browser_select_option",
+    description: "Choose an option in a native HTML select by ref or selector and by option value or exact visible label.",
+    parameters: {
+      ...TAB_PARAMS,
+      ref: { type: "integer", description: "Select element ref from browser_snapshot." },
+      selector: { type: "string", description: "CSS selector for the select element." },
+      value: { type: "string", description: "Exact option value; provide this or label." },
+      label: { type: "string", description: "Exact visible option label; provide this or value." },
+    },
+    output: {
+      schema: { type: "object", additionalProperties: true },
+      render: (_args, value) => [{ type: "text", text: `Selected ${JSON.stringify(value.label)} (${JSON.stringify(value.value)}) in tab ${value.tabId}.` }],
+    },
+    execute: async (args) => {
+      if ((args.ref === undefined) === !args.selector) throw new Error("provide exactly one of ref or selector");
+      if ((args.value === undefined) === (args.label === undefined)) throw new Error("provide exactly one of value or label");
+      const params = { ...tabSelector(args), value: args.value, label: args.label };
+      if (args.ref !== undefined) params.ref = args.ref;
+      if (args.selector !== undefined) params.selector = args.selector;
+      const data = await callBridge(endpoint, "select", params, timeoutMs);
+      return { tabId: data.tabId, value: data.value, label: data.label };
+    },
+    presentCall: () => ({ card: "generic", title: "Select option", kind: "other" }),
+  });
+
+  const checkTool = defineTool({
+    name: "browser_check",
+    description: "Set a checkbox, radio, or role=checkbox/switch to the requested checked state using a real click.",
+    parameters: {
+      ...TAB_PARAMS,
+      ref: { type: "integer", description: "Control ref from browser_snapshot." },
+      selector: { type: "string", description: "CSS selector for the control." },
+      checked: { type: "boolean", required: true, description: "Whether the control should be checked." },
+    },
+    output: {
+      schema: { type: "object", additionalProperties: true },
+      render: (_args, value) => [{
+        type: "text",
+        text: value.verified
+          ? `${value.checked ? "Checked" : "Unchecked"} control in tab ${value.tabId}.`
+          : `Click sent, but tab ${value.tabId} reports ${value.checked ? "checked" : "unchecked"}; the requested state was not confirmed.`,
+      }],
+    },
+    execute: async (args) => {
+      if ((args.ref === undefined) === !args.selector) throw new Error("provide exactly one of ref or selector");
+      const params = { ...tabSelector(args), checked: args.checked };
+      if (args.ref !== undefined) params.ref = args.ref;
+      if (args.selector !== undefined) params.selector = args.selector;
+      return callBridge(endpoint, "check", params, timeoutMs);
+    },
+    presentCall: (args) => ({ card: "generic", title: `${args.checked ? "Check" : "Uncheck"} control`, kind: "other" }),
+  });
+
+  const clickAtTool = defineTool({
+    name: "browser_click_at",
+    description: "Click a point in the visible viewport using CSS-pixel coordinates, for controls that have no DOM ref. Use browser_shot metadata to map screenshot pixels; full-page images need scrolling first.",
+    parameters: {
+      ...TAB_PARAMS,
+      x: { type: "number", required: true, description: "Viewport x coordinate in CSS pixels." },
+      y: { type: "number", required: true, description: "Viewport y coordinate in CSS pixels." },
+    },
+    output: {
+      schema: { type: "object", additionalProperties: true },
+      render: (_args, value) => [{ type: "text", text: `Clicked viewport point (${value.x}, ${value.y}) in tab ${value.tabId}.` }],
+    },
+    execute: async (args) => {
+      const data = await callBridge(endpoint, "clickAt", { ...tabSelector(args), x: args.x, y: args.y }, timeoutMs);
+      return { tabId: data.tabId, x: data.x, y: data.y, viewportWidth: data.viewportWidth, viewportHeight: data.viewportHeight };
+    },
+    presentCall: () => ({ card: "generic", title: "Click viewport point", kind: "other" }),
+  });
+
+  ctx.tools.register(tabsTool);
+  ctx.tools.register(snapshotTool);
+  ctx.tools.register(textTool);
+  ctx.tools.register(clickTool);
+  ctx.tools.register(typeTool);
+  ctx.tools.register(shotTool);
+  ctx.tools.register(gotoTool);
+  ctx.tools.register(evalTool);
+  ctx.tools.register(keyTool);
+  ctx.tools.register(openTool);
+  ctx.tools.register(waitForTool);
+  ctx.tools.register(htmlTool);
+  ctx.tools.register(activateTool);
+  ctx.tools.register(closeTool);
+  ctx.tools.register(reloadTool);
+  ctx.tools.register(scrollTool);
+  ctx.tools.register(selectTool);
+  ctx.tools.register(checkTool);
+  ctx.tools.register(clickAtTool);
+}

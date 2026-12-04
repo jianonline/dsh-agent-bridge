@@ -1,0 +1,530 @@
+// DSH Agent Bridge - runs inside your real Chrome profile.
+// Long-polls a localhost command server, executes each command with the debugger
+// (CDP) API, and posts the result back. Local-only: 127.0.0.1:9231.
+
+const BRIDGE = "http://127.0.0.1:9231";
+let polling = false;
+let tokenPromise;
+const nextRefByTab = new Map();
+chrome.tabs.onRemoved.addListener((tabId) => nextRefByTab.delete(tabId));
+
+async function getBridgeToken() {
+  if (!tokenPromise) {
+    tokenPromise = (async () => {
+      const paths = [
+        "bridge-token.txt",
+        "chrome-cdp/agent-bridge/extension/bridge-token.txt",
+      ];
+      for (const path of paths) {
+        try {
+          const response = await fetch(chrome.runtime.getURL(path), { cache: "no-store" });
+          if (response.ok) {
+            const token = (await response.text()).trim();
+            if (token.length >= 40) return token;
+          }
+        } catch (_) {}
+      }
+      throw new Error("local bridge token file is missing or invalid");
+    })().catch((error) => {
+      tokenPromise = null;
+      throw error;
+    });
+  }
+  return tokenPromise;
+}
+
+async function bridgeFetch(path, init = {}) {
+  const token = await getBridgeToken();
+  const headers = { ...(init.headers || {}), Authorization: `Bearer ${token}` };
+  return fetch(BRIDGE + path, { ...init, headers });
+}
+
+const tabsQuery = (q) => new Promise((r) => chrome.tabs.query(q || {}, r));
+const tabsUpdate = (id, p) => new Promise((r) => chrome.tabs.update(id, p, r));
+const tabsCreate = (p) => new Promise((r) => chrome.tabs.create(p, r));
+
+async function attach(tabId) {
+  const targets = await chrome.debugger.getTargets();
+  const t = targets.find((x) => x.tabId === tabId);
+  if (t && t.attached) return;
+  await chrome.debugger.attach({ tabId }, "1.3");
+}
+
+function send(tabId, method, params) {
+  return new Promise((resolve, reject) => {
+    chrome.debugger.sendCommand({ tabId }, method, params || {}, (res) => {
+      const err = chrome.runtime.lastError;
+      if (err) reject(new Error(err.message));
+      else resolve(res);
+    });
+  });
+}
+
+async function pickTab(p) {
+  const all = (await tabsQuery({})).filter((t) => !t.url || !/^chrome(-extension)?:\/\//.test(t.url));
+  if (p.tabId != null) return all.find((t) => t.id === p.tabId) || null;
+  if (p.match) {
+    const m = String(p.match);
+    return all.find((t) => (t.title || "").includes(m) || (t.url || "").includes(m)) || null;
+  }
+  if (p.index != null) return all[Number(p.index)] || null;
+  return all.find((t) => t.active) || all[0] || null;
+}
+
+async function evaluate(tabId, expression) {
+  const r = await send(tabId, "Runtime.evaluate", {
+    expression,
+    returnByValue: true,
+    awaitPromise: true,
+    userGesture: true,
+  });
+  if (r.exceptionDetails) {
+    const d = r.exceptionDetails;
+    throw new Error((d.exception && d.exception.description) || d.text || "eval error");
+  }
+  return r.result ? r.result.value : undefined;
+}
+
+const sel = (s) => JSON.stringify(s);
+
+async function execute(cmd) {
+  const p = cmd.params || {};
+  switch (cmd.action) {
+    case "tabs": {
+      const all = await tabsQuery({});
+      return all
+        .filter((t) => !t.url || !/^chrome(-extension)?:\/\//.test(t.url))
+        .map((t, i) => ({
+          index: i,
+          id: t.id,
+          title: t.title,
+          url: (t.url || "").slice(0, 200),
+          active: t.active,
+          windowId: t.windowId,
+        }));
+    }
+
+    case "activate": {
+      const t = await pickTab(p);
+      if (!t) throw new Error("no matching tab");
+      await tabsUpdate(t.id, { active: true });
+      await new Promise((r) => chrome.windows.update(t.windowId, { focused: true }, r));
+      return { activated: t.id, title: t.title };
+    }
+
+    case "open": {
+      const t = await tabsCreate({ url: p.url, active: p.active !== false });
+      return { id: t.id, url: t.url };
+    }
+
+    case "close": {
+      const t = await pickTab(p);
+      if (!t) throw new Error("no matching tab");
+      await new Promise((r) => chrome.tabs.remove(t.id, r));
+      return { closed: t.id };
+    }
+
+    case "goto": {
+      const t = await pickTab(p);
+      if (!t) throw new Error("no matching tab");
+      await tabsUpdate(t.id, { url: p.url });
+      return { id: t.id, url: p.url };
+    }
+
+    case "reload": {
+      const t = await pickTab(p);
+      if (!t) throw new Error("no matching tab");
+      await new Promise((r) => chrome.tabs.reload(t.id, {}, r));
+      return { reloaded: t.id };
+    }
+
+    case "eval": {
+      const t = await pickTab(p);
+      if (!t) throw new Error("no matching tab");
+      await attach(t.id);
+      const value = await evaluate(t.id, p.expr);
+      return { tabId: t.id, value };
+    }
+
+    case "text": {
+      const t = await pickTab(p);
+      if (!t) throw new Error("no matching tab");
+      await attach(t.id);
+      return { tabId: t.id, value: await evaluate(t.id, "document.body ? document.body.innerText : ''") };
+    }
+
+    case "html": {
+      const t = await pickTab(p);
+      if (!t) throw new Error("no matching tab");
+      await attach(t.id);
+      const max = p.max || 20000;
+      const v = await evaluate(t.id, "document.documentElement.outerHTML");
+      return { tabId: t.id, value: String(v || "").slice(0, max) };
+    }
+
+    case "snapshot": {
+      const t = await pickTab(p);
+      if (!t) throw new Error("no matching tab");
+      await attach(t.id);
+      const max = Number.isInteger(p.max) ? Math.min(500, Math.max(1, p.max)) : 150;
+      const firstRef = nextRefByTab.get(t.id) || 1;
+      const data = await evaluate(
+        t.id,
+        `(() => {
+          const key = "__dshAgentBridgeRefState_v1";
+          let state = window[key];
+          if (!state || !(state.byElement instanceof WeakMap) || !(state.byRef instanceof Map)) {
+            state = { next: ${firstRef}, byElement: new WeakMap(), byRef: new Map() };
+            Object.defineProperty(window, key, { value: state, writable: true, configurable: true });
+          }
+          for (const [ref, el] of state.byRef.entries()) {
+            if (!el || !el.isConnected) {
+              state.byRef.delete(ref);
+              if (el) state.byElement.delete(el);
+            }
+          }
+          const selector = 'a[href],button,input:not([type="hidden"]),textarea,select,[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="switch"],[role="tab"],[role="menuitem"],[role="option"],[contenteditable="true"],[tabindex]:not([tabindex="-1"])';
+          const candidates = Array.from(document.querySelectorAll(selector));
+          const visible = candidates.filter((e) => {
+            const style = getComputedStyle(e);
+            const rect = e.getBoundingClientRect();
+            return !e.hidden && !e.closest('[aria-hidden="true"]') && style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity) !== 0 && rect.width > 0 && rect.height > 0;
+          });
+          const nodes = visible.slice(0, ${max}).map((e) => {
+            let ref = state.byElement.get(e);
+            if (!ref) {
+              ref = state.next++;
+              state.byElement.set(e, ref);
+              state.byRef.set(ref, e);
+            }
+            const tag = e.tagName.toLowerCase();
+            const role = e.getAttribute("role");
+            const kind = role || (tag === "a" ? "link" : tag === "button" ? "button" : tag === "input" ? (e.type === "checkbox" || e.type === "radio" ? e.type : e.type === "submit" || e.type === "button" ? "button" : "input") : tag === "textarea" ? "textarea" : tag === "select" ? "select" : e.isContentEditable ? "contenteditable" : "widget");
+            const labelledBy = (e.getAttribute("aria-labelledby") || "").split(" ").filter(Boolean).map((id) => document.getElementById(id)).filter(Boolean).map((n) => n.innerText || n.textContent || "").join(" ");
+            const labels = e.labels ? Array.from(e.labels).map((n) => n.innerText || n.textContent || "").join(" ") : "";
+            const name = String(e.getAttribute("aria-label") || labelledBy || labels || e.innerText || e.textContent || e.getAttribute("placeholder") || e.title || e.getAttribute("alt") || "").trim().slice(0, 200);
+            const out = { ref, kind, name };
+            if (e.type !== "password" && "value" in e && e.value !== "") out.value = String(e.value).slice(0, 500);
+            if (e.href) out.href = e.href;
+            if ("checked" in e) out.checked = !!e.checked;
+            out.readonly = !!e.readOnly;
+            out.disabled = !!e.disabled;
+            if (e.getAttribute("aria-expanded") !== null) out.expanded = e.getAttribute("aria-expanded") === "true";
+            return out;
+          });
+          const context = [];
+          if (${p.text === true}) {
+            const addContext = (kind, value) => {
+              const text = String(value || "").replace(/\\s+/g, " ").trim().slice(0, 300);
+              if (text && context.length < 80) context.push({kind, text});
+            };
+            for (const e of document.querySelectorAll("h1,h2,h3,h4,h5,h6")) addContext("heading", e.innerText || e.textContent);
+            for (const e of document.querySelectorAll("label")) addContext("label", e.innerText || e.textContent);
+            for (const e of document.querySelectorAll("th")) addContext("table-header", e.innerText || e.textContent);
+          }
+          return { tabId: ${t.id}, url: location.href, title: document.title, total: visible.length, nodes, truncated: visible.length > ${max}, iframes: document.querySelectorAll("iframe").length, refs: true, nextRef: state.next, context };
+        })()`
+      );
+      if (Number.isInteger(data.nextRef)) nextRefByTab.set(t.id, data.nextRef);
+      return data;
+    }
+
+    case "scroll": {
+      const t = await pickTab(p);
+      if (!t) throw new Error("no matching tab");
+      await attach(t.id);
+      const viewport = await evaluate(t.id, "({width: innerWidth, height: innerHeight})");
+      const x = Number.isFinite(p.x) ? Number(p.x) : viewport.width / 2;
+      const y = Number.isFinite(p.y) ? Number(p.y) : viewport.height / 2;
+      const deltaX = Number.isFinite(p.deltaX) ? Math.max(-5000, Math.min(5000, Number(p.deltaX))) : 0;
+      const deltaY = Number.isFinite(p.deltaY) ? Math.max(-5000, Math.min(5000, Number(p.deltaY))) : 500;
+      if (x < 0 || y < 0 || x > viewport.width || y > viewport.height) throw new Error("scroll point is outside the viewport");
+      if (deltaX === 0 && deltaY === 0) return { tabId: t.id, x: Math.round(x), y: Math.round(y), deltaX, deltaY, method: "no-op" };
+      let timer;
+      try {
+        await Promise.race([
+          send(t.id, "Input.synthesizeScrollGesture", {
+            x,
+            y,
+            xDistance: -deltaX,
+            yDistance: -deltaY,
+            speed: 800,
+            gestureSourceType: "mouse",
+          }),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error("scroll gesture timed out after 10s")), 10000);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+      return { tabId: t.id, x: Math.round(x), y: Math.round(y), deltaX, deltaY, method: "synthesizeScrollGesture" };
+    }
+
+    case "select": {
+      const t = await pickTab(p);
+      if (!t) throw new Error("no matching tab");
+      await attach(t.id);
+      if ((Number.isInteger(p.ref) && !!p.selector) || (!Number.isInteger(p.ref) && !p.selector)) {
+        throw new Error("select needs exactly one of ref or selector");
+      }
+      if ((p.value !== undefined) === (p.label !== undefined)) throw new Error("select needs exactly one of value or label");
+      const target = Number.isInteger(p.ref)
+        ? `(() => { const s = window["__dshAgentBridgeRefState_v1"]; return s && s.byRef.get(${Number(p.ref)}); })()`
+        : `document.querySelector(${sel(p.selector)})`;
+      const result = await evaluate(
+        t.id,
+        `(() => {
+          const e = ${target};
+          if (!e || !e.isConnected) return {error: "stale or missing select target"};
+          if (!(e instanceof HTMLSelectElement)) return {error: "target is not a native select"};
+          if (e.disabled) return {error: "select is disabled"};
+          const options = Array.from(e.options);
+          const option = ${p.value !== undefined
+            ? `options.find((o) => o.value === ${sel(String(p.value))})`
+            : `options.find((o) => (o.label || o.textContent || "").trim() === ${sel(String(p.label))})`};
+          if (!option || option.disabled) return {error: "matching option not found or disabled"};
+          e.scrollIntoView({block: "center", inline: "center"});
+          const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set;
+          setter.call(e, option.value);
+          e.dispatchEvent(new Event("input", {bubbles: true}));
+          e.dispatchEvent(new Event("change", {bubbles: true}));
+          const selected = e.selectedOptions[0];
+          return {value: e.value, label: selected ? (selected.label || selected.textContent || "").trim() : ""};
+        })()`
+      );
+      if (result && result.error) throw new Error(result.error);
+      return { tabId: t.id, value: result.value, label: result.label };
+    }
+
+    case "check": {
+      const t = await pickTab(p);
+      if (!t) throw new Error("no matching tab");
+      await attach(t.id);
+      if ((Number.isInteger(p.ref) && !!p.selector) || (!Number.isInteger(p.ref) && !p.selector)) {
+        throw new Error("check needs exactly one of ref or selector");
+      }
+      if (typeof p.checked !== "boolean") throw new Error("check needs a boolean checked value");
+      const target = Number.isInteger(p.ref)
+        ? `(() => { const s = window["__dshAgentBridgeRefState_v1"]; return s && s.byRef.get(${Number(p.ref)}); })()`
+        : `document.querySelector(${sel(p.selector)})`;
+      const before = await evaluate(
+        t.id,
+        `(() => {
+          const e = ${target};
+          if (!e || !e.isConnected) return {error: "stale or missing control"};
+          const role = e.getAttribute("role");
+          const native = e instanceof HTMLInputElement && ["checkbox", "radio"].includes(e.type);
+          const custom = ["checkbox", "radio", "switch"].includes(role);
+          if (!native && !custom) return {error: "target is not a checkbox, radio, or switch"};
+          if (e.disabled || e.getAttribute("aria-disabled") === "true") return {error: "control is disabled"};
+          const current = native ? !!e.checked : e.getAttribute("aria-checked") === "true";
+          if (native && e.type === "radio" && ${p.checked === false} && current) return {error: "a checked radio control cannot be unchecked directly"};
+          e.scrollIntoView({block: "center", inline: "center"});
+          const r = e.getBoundingClientRect();
+          return {current, x: r.x + r.width / 2, y: r.y + r.height / 2};
+        })()`
+      );
+      if (before && before.error) throw new Error(before.error);
+      if (!before) throw new Error("control target not found");
+      if (before.current !== p.checked) {
+        await send(t.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x: before.x, y: before.y });
+        await send(t.id, "Input.dispatchMouseEvent", { type: "mousePressed", x: before.x, y: before.y, button: "left", clickCount: 1, buttons: 1 });
+        await send(t.id, "Input.dispatchMouseEvent", { type: "mouseReleased", x: before.x, y: before.y, button: "left", clickCount: 1, buttons: 0 });
+      }
+      const actual = await evaluate(
+        t.id,
+        `(() => { const e = ${target}; if (!e || !e.isConnected) return null;
+          return e instanceof HTMLInputElement ? !!e.checked : e.getAttribute("aria-checked") === "true"; })()`
+      );
+      return { tabId: t.id, checked: actual === true, requested: p.checked, verified: actual === p.checked };
+    }
+
+    case "clickAt": {
+      const t = await pickTab(p);
+      if (!t) throw new Error("no matching tab");
+      if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) throw new Error("clickAt needs numeric x and y");
+      await attach(t.id);
+      const viewport = await evaluate(t.id, "({width: innerWidth, height: innerHeight})");
+      const x = Number(p.x);
+      const y = Number(p.y);
+      if (x < 0 || y < 0 || x >= viewport.width || y >= viewport.height) throw new Error("click point is outside the viewport");
+      await send(t.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+      await send(t.id, "Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1, buttons: 1 });
+      await send(t.id, "Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1, buttons: 0 });
+      return { tabId: t.id, x: Math.round(x), y: Math.round(y), viewportWidth: viewport.width, viewportHeight: viewport.height };
+    }
+
+    case "click": {
+      const t = await pickTab(p);
+      if (!t) throw new Error("no matching tab");
+      await attach(t.id);
+      let box;
+      let clicked;
+      if (Number.isInteger(p.ref)) {
+        box = await evaluate(
+          t.id,
+          `(() => {
+            const state = window["__dshAgentBridgeRefState_v1"];
+            const e = state && state.byRef.get(${Number(p.ref)});
+            if (!e || !e.isConnected) return null;
+            e.scrollIntoView({block: "center", inline: "center"});
+            const r = e.getBoundingClientRect();
+            return {x: r.x + r.width / 2, y: r.y + r.height / 2};
+          })()`
+        );
+        if (!box) throw new Error("stale or unknown ref: " + p.ref);
+        clicked = "ref " + p.ref;
+      } else {
+        if (!p.selector) throw new Error("click needs ref from snapshot or selector");
+        box = await evaluate(
+          t.id,
+          `(() => { const e = document.querySelector(${sel(p.selector)}); if (!e) return null;
+            e.scrollIntoView({block:'center', inline:'center'});
+            const r = e.getBoundingClientRect();
+            return {x: r.x + r.width/2, y: r.y + r.height/2, w: r.width, h: r.height}; })()`
+        );
+        if (!box) throw new Error("selector not found: " + p.selector);
+        clicked = p.selector;
+      }
+      await send(t.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y });
+      await send(t.id, "Input.dispatchMouseEvent", {
+        type: "mousePressed", x: box.x, y: box.y, button: "left", clickCount: 1, buttons: 1,
+      });
+      await send(t.id, "Input.dispatchMouseEvent", {
+        type: "mouseReleased", x: box.x, y: box.y, button: "left", clickCount: 1, buttons: 0,
+      });
+      return { tabId: t.id, clicked, x: Math.round(box.x), y: Math.round(box.y) };
+    }
+
+    case "type": {
+      const t = await pickTab(p);
+      if (!t) throw new Error("no matching tab");
+      await attach(t.id);
+      if (Number.isInteger(p.ref)) {
+        const ok = await evaluate(
+          t.id,
+          `(() => {
+            const state = window["__dshAgentBridgeRefState_v1"];
+            const e = state && state.byRef.get(${Number(p.ref)});
+            if (!e || !e.isConnected) return false;
+            e.scrollIntoView({block: "center"});
+            e.focus();
+            if (e.isContentEditable) {
+              const range = document.createRange();
+              range.selectNodeContents(e);
+              const selection = window.getSelection();
+              selection.removeAllRanges();
+              selection.addRange(range);
+            } else if (e.select && e.tagName !== "SELECT") {
+              e.select();
+            }
+            return true;
+          })()`
+        );
+        if (!ok) throw new Error("stale or unknown ref: " + p.ref);
+      } else if (p.selector) {
+        const ok = await evaluate(
+          t.id,
+          `(() => { const e = document.querySelector(${sel(p.selector)}); if (!e) return false;
+            e.scrollIntoView({block:'center'}); e.focus();
+            if (e.select && e.tagName !== 'SELECT') e.select();
+            return true; })()`
+        );
+        if (!ok) throw new Error("selector not found: " + p.selector);
+      }
+      await send(t.id, "Input.insertText", { text: p.text });
+      return { tabId: t.id, typed: String(p.text).length };
+    }
+
+    case "key": {
+      const t = await pickTab(p);
+      if (!t) throw new Error("no matching tab");
+      await attach(t.id);
+      for (const type of ["keyDown", "keyUp"]) {
+        await send(t.id, "Input.dispatchKeyEvent", { type, key: p.key, code: p.code || p.key, windowsVirtualKeyCode: p.vk });
+      }
+      return { tabId: t.id, key: p.key };
+    }
+
+    case "shot": {
+      const t = await pickTab(p);
+      if (!t) throw new Error("no matching tab");
+      await attach(t.id);
+      const viewport = await evaluate(t.id, "({width: innerWidth, height: innerHeight, deviceScaleFactor: devicePixelRatio})");
+      const r = await send(t.id, "Page.captureScreenshot", {
+        format: "png",
+        captureBeyondViewport: !!p.full,
+      });
+      return {
+        tabId: t.id,
+        title: t.title,
+        data: r.data,
+        viewportWidth: viewport.width,
+        viewportHeight: viewport.height,
+        deviceScaleFactor: viewport.deviceScaleFactor,
+      };
+    }
+
+    case "cookies": {
+      const t = await pickTab(p);
+      if (!t) throw new Error("no matching tab");
+      await attach(t.id);
+      const r = await send(t.id, "Network.getAllCookies", {});
+      const flt = p.filter || "";
+      return {
+        tabId: t.id,
+        total: r.cookies.length,
+        cookies: r.cookies
+          .filter((c) => !flt || (c.domain || "").includes(flt))
+          .map((c) => ({ domain: c.domain, name: c.name, len: (c.value || "").length })),
+      };
+    }
+
+    case "detach": {
+      const t = await pickTab(p);
+      if (!t) throw new Error("no matching tab");
+      await chrome.debugger.detach({ tabId: t.id });
+      return { detached: t.id };
+    }
+
+    case "ping":
+      return { pong: true, at: Date.now() };
+
+    default:
+      throw new Error("unknown action: " + cmd.action);
+  }
+}
+
+async function pollLoop() {
+  if (polling) return;
+  polling = true;
+  for (;;) {
+    try {
+      const res = await bridgeFetch("/poll?wait=20", { cache: "no-store" });
+      if (!res.ok) throw new Error("relay poll failed: " + res.status);
+      const cmd = await res.json();
+      if (!cmd || cmd.none) continue;
+      let out;
+      try {
+        out = { id: cmd.id, ok: true, data: await execute(cmd) };
+      } catch (e) {
+        out = { id: cmd.id, ok: false, error: String((e && e.message) || e) };
+      }
+      const posted = await bridgeFetch("/result", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(out),
+      });
+      if (!posted.ok) throw new Error("relay result post failed: " + posted.status);
+    } catch (e) {
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+  }
+}
+
+chrome.runtime.onInstalled.addListener(() => pollLoop());
+chrome.runtime.onStartup.addListener(() => pollLoop());
+chrome.alarms.create("bridge-keepalive", { periodInMinutes: 0.5 });
+chrome.alarms.onAlarm.addListener(() => pollLoop());
+pollLoop();

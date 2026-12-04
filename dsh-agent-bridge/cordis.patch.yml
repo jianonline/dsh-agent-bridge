@@ -1,0 +1,6 @@
+- insert:
+    - id: agent-bridge
+      name: dsh-agent-bridge
+      config:
+        endpoint: http://127.0.0.1:9231
+        timeoutMs: 60000
