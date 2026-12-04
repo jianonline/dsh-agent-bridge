@@ -288,6 +288,13 @@ export function apply(ctx, config) {
           "Only list elements whose name, href, selector or kind contains this text (case-insensitive). " +
           "Useful on long pages when you already know what you are looking for, e.g. \"登录\".",
       },
+      diff: {
+        type: "boolean",
+        description:
+          "Only list elements that are new or changed since the last snapshot in this tab (reuses stable refs). " +
+          "Good for watching a page update without re-reading everything. First call in a tab returns nothing; " +
+          "make a plain snapshot first to seed the baseline.",
+      },
     },
     output: {
       schema: { type: "object", additionalProperties: true },
@@ -308,6 +315,8 @@ export function apply(ctx, config) {
           `${value.total} element(s)`,
           value.truncated ? `showing the first ${value.count}` : null,
           value.filtered ? `${value.filtered} hidden by filter` : null,
+          value.changed != null ? `${value.changed} changed/new` : null,
+          value.removed && value.removed.length ? `${value.removed.length} removed` : null,
         ]
           .filter(Boolean)
           .join(" · ");
@@ -337,7 +346,7 @@ export function apply(ctx, config) {
       const data = await callBridge(
         endpoint,
         "snapshot",
-        { ...tabSelector(args), max: cap, text: args.text === true },
+        { ...tabSelector(args), max: cap, text: args.text === true, diff: args.diff === true },
         timeoutMs,
       );
       let nodes = Array.isArray(data.nodes) ? data.nodes : [];
@@ -362,6 +371,8 @@ export function apply(ctx, config) {
         iframes: data.iframes || 0,
         refs: data.refs === true,
         filtered,
+        removed: Array.isArray(data.removed) ? data.removed : [],
+        changed: data.changed,
         nodes,
         context: args.text === true && Array.isArray(data.context) ? data.context.slice(0, 80) : [],
       };
@@ -661,25 +672,21 @@ export function apply(ctx, config) {
     timeoutMs: 180000,
     execute: async (args) => {
       const checks = [];
-      if (args.selector) checks.push(`!!document.querySelector(${JSON.stringify(args.selector)})`);
-      if (args.text) checks.push(`!!document.body && document.body.innerText.includes(${JSON.stringify(args.text)})`);
-      if (args.url) checks.push(`location.href.includes(${JSON.stringify(args.url)})`);
-      if (args.expression) checks.push(`Boolean(await (${args.expression}))`);
+      if (args.selector) checks.push("selector");
+      if (args.text) checks.push("text");
+      if (args.url) checks.push("url");
+      if (args.expression) checks.push("expression");
       if (!checks.length) throw new Error("browser_wait_for needs selector, text, url, or expression");
       const budget = Number.isInteger(args.timeoutMs) && args.timeoutMs > 0 ? args.timeoutMs : DEFAULT_WAIT_MS;
-      const expr = `(async () => { try { return ${checks.join(" && ")}; } catch (_) { return false; } })()`;
-      const started = Date.now();
-      const deadline = started + budget;
-      let tabId;
-      while (Date.now() < deadline) {
-        const data = await callBridge(endpoint, "eval", { ...tabSelector(args), expr }, timeoutMs);
-        tabId = data.tabId;
-        if (data.value === true) {
-          return { tabId, met: true, waitedMs: Date.now() - started };
-        }
-        await sleep(WAIT_POLL_MS);
-      }
-      return { tabId, met: false, waitedMs: Date.now() - started };
+      const params = { ...tabSelector(args), timeoutMs: budget };
+      if (args.selector !== undefined) params.selector = args.selector;
+      if (args.text !== undefined) params.text = args.text;
+      if (args.url !== undefined) params.url = args.url;
+      if (args.expression !== undefined) params.expression = args.expression;
+      // Page-side loop: the extension keeps polling inside the page and returns
+      // once, instead of the wrapper round-tripping every WAIT_POLL_MS.
+      const data = await callBridge(endpoint, "waitFor", params, budget + 5000);
+      return { tabId: data.tabId, met: data.met === true, waitedMs: data.waitedMs };
     },
     presentCall: (args) => ({
       card: "generic",
@@ -849,6 +856,172 @@ export function apply(ctx, config) {
     presentCall: () => ({ card: "generic", title: "Click viewport point", kind: "other" }),
   });
 
+  const cookiesTool = defineTool({
+    name: "browser_cookies",
+    description:
+      "List the cookies Chrome currently holds, filtered by a domain or name substring. Values are never " +
+      "returned — only the domain, name and value length — so use this to check login/session presence, not " +
+      "to read secret values.",
+    parameters: {
+      filter: {
+        type: "string",
+        description: "Substring matched against the cookie domain (e.g. \"github.com\").",
+      },
+    },
+    output: {
+      schema: { type: "object", additionalProperties: true },
+      render: (_args, value) => [
+        {
+          type: "text",
+          text: value.total
+            ? `${value.total} cookie(s) in tab ${value.tabId}:\n` +
+              value.cookies.map((c) => `${c.domain} · ${c.name} (${c.len} chars)`).join("\n")
+            : `No cookies in tab ${value.tabId}.`,
+        },
+      ],
+    },
+    execute: async (args) => {
+      const data = await callBridge(
+        endpoint,
+        "cookies",
+        { filter: args.filter || "" },
+        timeoutMs,
+      );
+      return { tabId: data.tabId, total: data.total, cookies: data.cookies };
+    },
+    presentCall: (args) => ({ card: "generic", title: `List cookies${args.filter ? ` · ${args.filter}` : ""}`, kind: "other" }),
+  });
+
+  const batchTool = defineTool({
+    name: "browser_batch",
+    description:
+      "Run several browser actions in order against the same tab with a single call, so filling a form does " +
+      "not cost one tool round-trip per field. Each step reuses the arguments of a single browser_* tool " +
+      "(click, type, select_option, check, scroll, click_at, key, wait_for, eval). Steps run sequentially; " +
+      "if one fails the rest are skipped and the error is returned.",
+    parameters: {
+      ...TAB_PARAMS,
+      steps: {
+        type: "array",
+        required: true,
+        description:
+          "Ordered actions. Each item is {action, ...args}; action is one of click|type|select_option|check|scroll|click_at|key|wait_for|eval.",
+      },
+    },
+    output: {
+      schema: { type: "object", additionalProperties: true },
+      render: (_args, value) => {
+        const rows = value.results
+          .map((r, i) => `${i}. ${r.ok ? "ok" : "FAILED"}: ${r.summary}`)
+          .join("\n");
+        return [{ type: "text", text: `${value.done}/${value.total} step(s) done in tab ${value.tabId}:\n${rows}` }];
+      },
+    },
+    execute: async (args) => {
+      if (!Array.isArray(args.steps) || !args.steps.length) throw new Error("browser_batch needs a non-empty steps array");
+      const tab = tabSelector(args);
+      const results = [];
+      let done = 0;
+      for (let i = 0; i < args.steps.length; i += 1) {
+        const step = args.steps[i] || {};
+        const action = String(step.action || "").toLowerCase();
+        let bridgeAction;
+        let params = { ...tab };
+        let summary;
+        try {
+          switch (action) {
+            case "click":
+              bridgeAction = "click";
+              if (step.ref !== undefined) params.ref = step.ref;
+              if (step.selector !== undefined) params.selector = step.selector;
+              if (params.ref === undefined && !params.selector) throw new Error("click needs ref or selector");
+              summary = `click ${step.ref !== undefined ? `ref ${step.ref}` : step.selector}`;
+              break;
+            case "type":
+              bridgeAction = "type";
+              if (typeof step.text !== "string") throw new Error("type needs text");
+              params.text = step.text;
+              if (step.ref !== undefined) params.ref = step.ref;
+              if (step.selector !== undefined) params.selector = step.selector;
+              summary = `type ${step.text.length} chars`;
+              break;
+            case "select_option":
+              bridgeAction = "select";
+              if ((step.ref === undefined) === !step.selector) throw new Error("select_option needs exactly one of ref or selector");
+              if ((step.value === undefined) === (step.label === undefined)) throw new Error("select_option needs exactly one of value or label");
+              if (step.ref !== undefined) params.ref = step.ref;
+              if (step.selector !== undefined) params.selector = step.selector;
+              params.value = step.value;
+              params.label = step.label;
+              summary = `select ${step.label ?? step.value}`;
+              break;
+            case "check":
+              bridgeAction = "check";
+              if ((step.ref === undefined) === !step.selector) throw new Error("check needs exactly one of ref or selector");
+              if (typeof step.checked !== "boolean") throw new Error("check needs a boolean checked");
+              if (step.ref !== undefined) params.ref = step.ref;
+              if (step.selector !== undefined) params.selector = step.selector;
+              params.checked = step.checked;
+              summary = `${step.checked ? "check" : "uncheck"}`;
+              break;
+            case "scroll":
+              bridgeAction = "scroll";
+              params.deltaX = step.deltaX;
+              params.deltaY = step.deltaY;
+              params.x = step.x;
+              params.y = step.y;
+              summary = `scroll (${step.deltaX ?? 0}, ${step.deltaY ?? 500})`;
+              break;
+            case "click_at":
+              bridgeAction = "clickAt";
+              if (!Number.isFinite(step.x) || !Number.isFinite(step.y)) throw new Error("click_at needs numeric x and y");
+              params.x = step.x;
+              params.y = step.y;
+              summary = `click_at (${step.x}, ${step.y})`;
+              break;
+            case "key":
+              bridgeAction = "key";
+              if (typeof step.key !== "string") throw new Error("key needs a key name");
+              const resolved = resolveKey(step.key);
+              params.key = resolved.key;
+              params.code = resolved.code;
+              if (resolved.vk !== undefined) params.vk = resolved.vk;
+              summary = `press ${step.key}`;
+              break;
+            case "wait_for":
+              bridgeAction = "waitFor";
+              if (step.selector === undefined && step.text === undefined && step.url === undefined && step.expression === undefined) {
+                throw new Error("wait_for needs selector, text, url, or expression");
+              }
+              if (step.selector !== undefined) params.selector = step.selector;
+              if (step.text !== undefined) params.text = step.text;
+              if (step.url !== undefined) params.url = step.url;
+              if (step.expression !== undefined) params.expression = step.expression;
+              params.timeoutMs = Number.isInteger(step.timeoutMs) && step.timeoutMs > 0 ? step.timeoutMs : DEFAULT_WAIT_MS;
+              summary = `wait_for`;
+              break;
+            case "eval":
+              bridgeAction = "eval";
+              if (typeof step.expr !== "string") throw new Error("eval needs expr");
+              params.expr = step.expr;
+              summary = "eval";
+              break;
+            default:
+              throw new Error(`unknown batch action: ${action}`);
+          }
+          await callBridge(endpoint, bridgeAction, params, timeoutMs);
+          done += 1;
+          results.push({ ok: true, summary });
+        } catch (err) {
+          results.push({ ok: false, summary, error: String((err && err.message) || err) });
+          break;
+        }
+      }
+      return { tabId: tab.tabId, total: args.steps.length, done, results };
+    },
+    presentCall: () => ({ card: "generic", title: "Run browser batch", kind: "other" }),
+  });
+
   ctx.tools.register(tabsTool);
   ctx.tools.register(snapshotTool);
   ctx.tools.register(textTool);
@@ -868,4 +1041,6 @@ export function apply(ctx, config) {
   ctx.tools.register(selectTool);
   ctx.tools.register(checkTool);
   ctx.tools.register(clickAtTool);
+  ctx.tools.register(batchTool);
+  ctx.tools.register(cookiesTool);
 }

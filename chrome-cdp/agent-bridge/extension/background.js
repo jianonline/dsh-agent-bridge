@@ -167,6 +167,7 @@ async function execute(cmd) {
       if (!t) throw new Error("no matching tab");
       await attach(t.id);
       const max = Number.isInteger(p.max) ? Math.min(500, Math.max(1, p.max)) : 150;
+      const diff = p.diff === true;
       const firstRef = nextRefByTab.get(t.id) || 1;
       const data = await evaluate(
         t.id,
@@ -174,9 +175,10 @@ async function execute(cmd) {
           const key = "__dshAgentBridgeRefState_v1";
           let state = window[key];
           if (!state || !(state.byElement instanceof WeakMap) || !(state.byRef instanceof Map)) {
-            state = { next: ${firstRef}, byElement: new WeakMap(), byRef: new Map() };
+            state = { next: ${firstRef}, byElement: new WeakMap(), byRef: new Map(), lastSig: new Map() };
             Object.defineProperty(window, key, { value: state, writable: true, configurable: true });
           }
+          if (!(state.lastSig instanceof Map)) state.lastSig = new Map();
           for (const [ref, el] of state.byRef.entries()) {
             if (!el || !el.isConnected) {
               state.byRef.delete(ref);
@@ -190,7 +192,10 @@ async function execute(cmd) {
             const rect = e.getBoundingClientRect();
             return !e.hidden && !e.closest('[aria-hidden="true"]') && style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity) !== 0 && rect.width > 0 && rect.height > 0;
           });
-          const nodes = visible.slice(0, ${max}).map((e) => {
+          const sliced = visible.slice(0, ${max});
+          const nodes = [];
+          const sigs = [];
+          for (const e of sliced) {
             let ref = state.byElement.get(e);
             if (!ref) {
               ref = state.next++;
@@ -210,8 +215,17 @@ async function execute(cmd) {
             out.readonly = !!e.readOnly;
             out.disabled = !!e.disabled;
             if (e.getAttribute("aria-expanded") !== null) out.expanded = e.getAttribute("aria-expanded") === "true";
-            return out;
-          });
+            nodes.push(out);
+            sigs.push(JSON.stringify([kind, name, out.value || "", out.href || "", out.checked ? 1 : 0]));
+          }
+          const currentRefs = new Set(nodes.map((n) => n.ref));
+          const nextSig = new Map(nodes.map((n, i) => [n.ref, sigs[i]]));
+          const removed = [...state.lastSig.entries()].filter(([r]) => !currentRefs.has(r)).map(([r]) => r);
+          let finalNodes = nodes;
+          if (${diff}) {
+            finalNodes = nodes.filter((n, i) => !state.lastSig.has(n.ref) || state.lastSig.get(n.ref) !== sigs[i]);
+          }
+          state.lastSig = nextSig;
           const context = [];
           if (${p.text === true}) {
             const addContext = (kind, value) => {
@@ -222,11 +236,35 @@ async function execute(cmd) {
             for (const e of document.querySelectorAll("label")) addContext("label", e.innerText || e.textContent);
             for (const e of document.querySelectorAll("th")) addContext("table-header", e.innerText || e.textContent);
           }
-          return { tabId: ${t.id}, url: location.href, title: document.title, total: visible.length, nodes, truncated: visible.length > ${max}, iframes: document.querySelectorAll("iframe").length, refs: true, nextRef: state.next, context };
+          return { tabId: ${t.id}, url: location.href, title: document.title, total: ${diff} ? finalNodes.length : visible.length, nodes: finalNodes, changed: ${diff} ? finalNodes.length : null, removed, truncated: visible.length > ${max}, iframes: document.querySelectorAll("iframe").length, refs: true, nextRef: state.next, context };
         })()`
       );
       if (Number.isInteger(data.nextRef)) nextRefByTab.set(t.id, data.nextRef);
       return data;
+    }
+
+    case "waitFor": {
+      const t = await pickTab(p);
+      if (!t) throw new Error("no matching tab");
+      await attach(t.id);
+      const checks = [];
+      if (p.selector) checks.push(`!!document.querySelector(${sel(p.selector)})`);
+      if (p.text) checks.push(`!!document.body && document.body.innerText.includes(${sel(p.text)})`);
+      if (p.url) checks.push(`location.href.includes(${sel(p.url)})`);
+      if (p.expression) checks.push(`Boolean(await (${p.expression}))`);
+      if (!checks.length) throw new Error("waitFor needs selector, text, url, or expression");
+      const budget = Number.isInteger(p.timeoutMs) && p.timeoutMs > 0 ? p.timeoutMs : 15000;
+      const expr = `(async () => {
+        const started = Date.now();
+        const deadline = started + ${budget};
+        while (Date.now() < deadline) {
+          try { if (${checks.join(" && ")}) return { met: true, waitedMs: Date.now() - started }; } catch (_) {}
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        return { met: false, waitedMs: Date.now() - started };
+      })()`;
+      const r = await evaluate(t.id, expr);
+      return { tabId: t.id, met: r.met === true, waitedMs: r.waitedMs };
     }
 
     case "scroll": {
@@ -472,13 +510,112 @@ async function execute(cmd) {
       await attach(t.id);
       const r = await send(t.id, "Network.getAllCookies", {});
       const flt = p.filter || "";
-      return {
-        tabId: t.id,
-        total: r.cookies.length,
-        cookies: r.cookies
-          .filter((c) => !flt || (c.domain || "").includes(flt))
-          .map((c) => ({ domain: c.domain, name: c.name, len: (c.value || "").length })),
-      };
+      const cookies = r.cookies
+        .filter((c) => !flt || (c.domain || "").includes(flt) || (c.name || "").includes(flt))
+        .map((c) => ({ domain: c.domain, name: c.name, len: (c.value || "").length }));
+      return { tabId: t.id, total: cookies.length, cookies };
+    }
+
+    case "batch": {
+      const tab = await pickTab(p);
+      if (!tab) throw new Error("no matching tab");
+      const results = [];
+      let done = 0;
+      const steps = Array.isArray(p.steps) ? p.steps : [];
+      for (let i = 0; i < steps.length; i += 1) {
+        const step = steps[i] || {};
+        const action = String(step.action || "").toLowerCase();
+        let sub = { action };
+        let summary;
+        switch (action) {
+          case "click":
+            if (step.ref !== undefined) sub.ref = step.ref;
+            if (step.selector !== undefined) sub.selector = step.selector;
+            if (sub.ref === undefined && sub.selector === undefined) throw new Error("batch click needs ref or selector");
+            summary = `click ${sub.ref !== undefined ? `ref ${sub.ref}` : sub.selector}`;
+            break;
+          case "type":
+            if (typeof step.text !== "string") throw new Error("batch type needs text");
+            sub.text = step.text;
+            if (step.ref !== undefined) sub.ref = step.ref;
+            if (step.selector !== undefined) sub.selector = step.selector;
+            if (sub.ref === undefined && sub.selector === undefined) throw new Error("batch type needs ref or selector");
+            summary = `type ${step.text.length} chars`;
+            break;
+          case "select_option":
+          case "select":
+            sub.action = "select";
+            if ((step.ref === undefined) === (step.selector === undefined)) throw new Error("batch select needs exactly one of ref or selector");
+            if ((step.value !== undefined) === (step.label !== undefined)) throw new Error("batch select needs exactly one of value or label");
+            if (step.ref !== undefined) sub.ref = step.ref;
+            if (step.selector !== undefined) sub.selector = step.selector;
+            sub.value = step.value;
+            sub.label = step.label;
+            summary = `select ${step.label ?? step.value}`;
+            break;
+          case "check":
+            if ((step.ref === undefined) === (step.selector === undefined)) throw new Error("batch check needs exactly one of ref or selector");
+            if (typeof step.checked !== "boolean") throw new Error("batch check needs a boolean checked");
+            if (step.ref !== undefined) sub.ref = step.ref;
+            if (step.selector !== undefined) sub.selector = step.selector;
+            sub.checked = step.checked;
+            summary = `${step.checked ? "check" : "uncheck"}`;
+            break;
+          case "scroll":
+            sub.deltaX = step.deltaX;
+            sub.deltaY = step.deltaY;
+            sub.x = step.x;
+            sub.y = step.y;
+            summary = `scroll (${step.deltaX ?? 0}, ${step.deltaY ?? 500})`;
+            break;
+          case "click_at":
+          case "clickAt":
+            sub.action = "clickAt";
+            if (!Number.isFinite(step.x) || !Number.isFinite(step.y)) throw new Error("batch click_at needs numeric x and y");
+            sub.x = step.x;
+            sub.y = step.y;
+            summary = `click_at (${step.x}, ${step.y})`;
+            break;
+          case "key":
+            if (typeof step.key !== "string") throw new Error("batch key needs a key name");
+            sub.key = step.key;
+            summary = `press ${step.key}`;
+            break;
+          case "wait_for":
+          case "waitFor":
+            sub.action = "waitFor";
+            if (step.selector === undefined && step.text === undefined && step.url === undefined && step.expression === undefined) {
+              throw new Error("batch wait_for needs selector, text, url, or expression");
+            }
+            if (step.selector !== undefined) sub.selector = step.selector;
+            if (step.text !== undefined) sub.text = step.text;
+            if (step.url !== undefined) sub.url = step.url;
+            if (step.expression !== undefined) sub.expression = step.expression;
+            sub.timeoutMs = Number.isInteger(step.timeoutMs) && step.timeoutMs > 0 ? step.timeoutMs : 15000;
+            summary = "wait_for";
+            break;
+          case "eval":
+            if (typeof step.expr !== "string") throw new Error("batch eval needs expr");
+            sub.expr = step.expr;
+            summary = "eval";
+            break;
+          default:
+            throw new Error(`unknown batch action: ${action}`);
+        }
+        sub.tabId = tab.id;
+        const act = sub.action;
+        const params = { ...sub };
+        delete params.action;
+        try {
+          const data = await execute({ action: act, params });
+          done += 1;
+          results.push({ ok: true, summary, data });
+        } catch (err) {
+          results.push({ ok: false, summary, error: String((err && err.message) || err) });
+          break;
+        }
+      }
+      return { tabId: tab.id, total: steps.length, done, results };
     }
 
     case "detach": {
