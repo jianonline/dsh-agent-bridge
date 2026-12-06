@@ -6,9 +6,9 @@
 #   ./install/install-unix.sh --no-autostart  # do not register a login item
 #   ./install/install-unix.sh --no-start      # do not start the relay now
 #
-# It creates the local auth token, starts the relay on 127.0.0.1:9231 and,
-# unless disabled, registers a login item (launchd on macOS, systemd --user on
-# Linux, XDG autostart as a fallback). The Chrome extension is loaded by hand
+# It creates the local auth token, restarts/starts the relay on 127.0.0.1:9231
+# and, unless disabled, registers a login item (launchd on macOS, systemd --user
+# on Linux, XDG autostart as a fallback). The Chrome extension is loaded by hand
 # from chrome://extensions - see the path printed at the end.
 set -euo pipefail
 
@@ -19,7 +19,11 @@ START=1
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --dest) DEST_ROOT="$2"; shift 2 ;;
+    --dest)
+      [ $# -ge 2 ] && [ -n "$2" ] || { echo "error: --dest requires a directory path" >&2; exit 2; }
+      DEST_ROOT="$2"
+      shift 2
+      ;;
     --no-autostart) AUTOSTART=0; shift ;;
     --no-start) START=0; shift ;;
     -h|--help) sed -n '2,12p' "${BASH_SOURCE[0]}"; exit 0 ;;
@@ -28,6 +32,7 @@ while [ $# -gt 0 ]; do
 done
 
 PORT=9231
+LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/dsh-agent-bridge"
 say() { printf '%s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
@@ -43,26 +48,38 @@ done
 [ -n "$PY" ] || die "Python 3.8+ not found (install python3 and retry)"
 say "python: $PY"
 
+mkdir -p "$DEST_ROOT"
+DEST_ROOT="$(cd "$DEST_ROOT" && pwd)"
+
 if [ "$DEST_ROOT" != "$SRC_ROOT" ]; then
-  mkdir -p "$DEST_ROOT"
   if command -v rsync >/dev/null 2>&1; then
-    rsync -a --exclude '.git' --exclude 'node_modules' --exclude 'bridge-token.txt' \
+    rsync -a --exclude '.git' --exclude 'node_modules' --exclude 'bridge-token.txt' --exclude '*.bak-*' \
       "$SRC_ROOT"/ "$DEST_ROOT"/
   else
-    (cd "$SRC_ROOT" && tar --exclude='./.git' --exclude='*/node_modules' --exclude='bridge-token.txt' -cf - .) \
+    (cd "$SRC_ROOT" && tar --exclude='./.git' --exclude='*/node_modules' --exclude='bridge-token.txt' --exclude='*.bak-*' -cf - .) \
       | (cd "$DEST_ROOT" && tar -xf -)
   fi
   say "installed into: $DEST_ROOT"
 fi
+
+chmod +x "$DEST_ROOT/start-bridge.sh" "$DEST_ROOT/install/install-unix.sh" 2>/dev/null || true
 
 RELAY_DIR="$DEST_ROOT/chrome-cdp/agent-bridge"
 EXT_DIR="$RELAY_DIR/extension"
 [ -f "$RELAY_DIR/server.py" ] || die "server.py missing under $RELAY_DIR"
 [ -f "$EXT_DIR/manifest.json" ] || die "extension manifest missing under $EXT_DIR"
 
+if [ ! -f "$RELAY_DIR/deployment.txt" ]; then
+  if [ "$DEST_ROOT" = "$SRC_ROOT" ]; then
+    printf 'source\n' > "$RELAY_DIR/deployment.txt"
+  else
+    printf 'installed\n' > "$RELAY_DIR/deployment.txt"
+  fi
+fi
+
 # One shared token for relay and extension; regenerate only when absent or short.
 TOKEN_FILE="$RELAY_DIR/bridge-token.txt"
-if [ -s "$TOKEN_FILE" ] && [ "$(tr -d '[:space:]' < "$TOKEN_FILE" | wc -c)" -ge 40 ]; then
+if [ -f "$TOKEN_FILE" ] && "$PY" -c 'import sys; t=open(sys.argv[1], encoding="utf-8").read().strip(); raise SystemExit(0 if len(t) >= 40 else 1)' "$TOKEN_FILE" 2>/dev/null; then
   say "token: reusing $TOKEN_FILE"
 else
   "$PY" - "$TOKEN_FILE" <<'PYEOF'
@@ -78,11 +95,38 @@ fi
 cp -f "$TOKEN_FILE" "$EXT_DIR/bridge-token.txt"
 chmod 644 "$EXT_DIR/bridge-token.txt" 2>/dev/null || true
 
-if [ "$START" -eq 1 ]; then
-  "$DEST_ROOT/start-bridge.sh" || die "relay failed to start (see the message above)"
-else
-  say "relay: not started (--no-start)"
-fi
+stop_existing_relay() {
+  # Stop tracked PID first if it points to server.py
+  if [ -f "$LOG_DIR/relay.pid" ]; then
+    old_pid="$(tr -d '[:space:]' < "$LOG_DIR/relay.pid" 2>/dev/null || true)"
+    if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+      if ps -p "$old_pid" -o args= 2>/dev/null | grep -q 'server\.py'; then
+        kill "$old_pid" 2>/dev/null || true
+      fi
+    fi
+    rm -f "$LOG_DIR/relay.pid"
+  fi
+
+  # Also stop any stray server.py listening on PORT so upgrades load new code
+  pids=""
+  if command -v lsof >/dev/null 2>&1; then
+    pids="$(lsof -tiTCP:"$PORT" -sTCP:LISTEN 2>/dev/null || true)"
+  elif command -v ss >/dev/null 2>&1; then
+    pids="$(ss -tlnp "sport = :$PORT" 2>/dev/null | sed -n 's/.*pid=\([0-9]\+\).*/\1/p' | sort -u || true)"
+  fi
+  for pid in $pids; do
+    if ps -p "$pid" -o args= 2>/dev/null | grep -q 'server\.py'; then
+      kill "$pid" 2>/dev/null || true
+    fi
+  done
+
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if ! curl -fsS -m 1 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.2
+  done
+}
 
 if [ "$AUTOSTART" -eq 1 ]; then
   case "$(uname -s)" in
@@ -101,8 +145,15 @@ if [ "$AUTOSTART" -eq 1 ]; then
   <key>StandardErrorPath</key><string>$HOME/Library/Logs/dsh-agent-bridge.log</string>
 </dict></plist>
 PLISTEOF
-      launchctl unload "$PLIST" >/dev/null 2>&1 || true
-      launchctl load "$PLIST" >/dev/null 2>&1 || say "warning: launchctl load failed; the login item will load next sign-in"
+      launchctl bootout "gui/$(id -u)/com.dsh.agent-bridge" >/dev/null 2>&1 || launchctl unload "$PLIST" >/dev/null 2>&1 || true
+      if [ "$START" -eq 1 ]; then
+        stop_existing_relay
+        if ! launchctl bootstrap "gui/$(id -u)" "$PLIST" >/dev/null 2>&1; then
+          launchctl load "$PLIST" >/dev/null 2>&1 || say "warning: launchctl load failed; falling back to direct start"
+        fi
+      else
+        say "note: autostart plist written; run 'launchctl bootstrap gui/$(id -u) $PLIST' or re-login to start"
+      fi
       say "autostart: $PLIST"
       ;;
     *)
@@ -124,6 +175,10 @@ WantedBy=default.target
 UNITEOF
         systemctl --user daemon-reload
         systemctl --user enable dsh-agent-bridge.service >/dev/null 2>&1 || true
+        if [ "$START" -eq 1 ]; then
+          stop_existing_relay
+          systemctl --user restart dsh-agent-bridge.service >/dev/null 2>&1 || true
+        fi
         say "autostart: $UNIT_DIR/dsh-agent-bridge.service"
         say "note: run 'loginctl enable-linger $USER' once if the relay should start before login."
       else
@@ -141,6 +196,15 @@ DESKEOF
       fi
       ;;
   esac
+fi
+
+if [ "$START" -eq 1 ]; then
+  if ! curl -fsS -m 1 "http://127.0.0.1:$PORT/health" 2>/dev/null | grep -q '"ok": *true'; then
+    stop_existing_relay
+  fi
+  "$DEST_ROOT/start-bridge.sh" || die "relay failed to start (see the message above)"
+else
+  say "relay: not started (--no-start)"
 fi
 
 say ""

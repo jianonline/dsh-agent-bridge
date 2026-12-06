@@ -4,8 +4,8 @@
 
 .DESCRIPTION
   Copies the package to a destination, creates the shared local auth token,
-  starts the relay on 127.0.0.1:9231, registers a per-user logon autostart
-  shortcut, and prints the extension folder to load in chrome://extensions.
+  restarts/starts the relay on 127.0.0.1:9231, registers a per-user logon
+  autostart shortcut, and prints the extension folder to load in chrome://extensions.
 
 .PARAMETER Dest
   Install directory. Default: %LOCALAPPDATA%\DSH-Agent-Bridge
@@ -30,41 +30,63 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$src = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$src = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..')).TrimEnd('\', '/')
+$destFull = [System.IO.Path]::GetFullPath($Dest).TrimEnd('\', '/')
 function Say($m) { Write-Host $m }
 function Fail($m) { Write-Error $m; exit 1 }
 
+function Test-RealPython([string]$exePath) {
+  if (-not $exePath -or -not (Test-Path -LiteralPath $exePath)) { return $false }
+  if ($exePath -like '*\Microsoft\WindowsApps\*') { return $false }
+  try {
+    & $exePath -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)" 2>$null | Out-Null
+    return ($LASTEXITCODE -eq 0)
+  } catch {
+    return $false
+  }
+}
+
 $py = $null
-foreach ($cand in @(
-    (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python312\pythonw.exe'),
-    (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python311\pythonw.exe'))) {
-  if (Test-Path -LiteralPath $cand) { $py = $cand; break }
+$pyCandidates = New-Object System.Collections.Generic.List[string]
+foreach ($ver in @('314', '313', '312', '311', '310', '39', '38')) {
+  $pyCandidates.Add((Join-Path $env:LOCALAPPDATA "Programs\Python\Python$ver\pythonw.exe"))
+  $pyCandidates.Add((Join-Path $env:ProgramFiles "Python$ver\pythonw.exe"))
 }
-if (-not $py) {
-  $cmd = Get-Command pythonw.exe -ErrorAction SilentlyContinue
-  if ($cmd) { $py = $cmd.Source }
+foreach ($cmdName in @('pythonw.exe', 'python.exe')) {
+  foreach ($cmd in (Get-Command $cmdName -All -ErrorAction SilentlyContinue)) {
+    $cand = $cmd.Source -replace 'python\.exe$', 'pythonw.exe'
+    $pyCandidates.Add($cand)
+  }
 }
-if (-not $py) {
-  $cmd = Get-Command python.exe -ErrorAction SilentlyContinue
-  if ($cmd) { $py = $cmd.Source -replace 'python\.exe$', 'pythonw.exe' }
+foreach ($cand in $pyCandidates) {
+  if (Test-RealPython $cand) {
+    $py = $cand
+    break
+  }
 }
-if (-not $py -or -not (Test-Path -LiteralPath $py)) { Fail 'Python 3 not found. Install Python 3.8+ (python.org) and retry.' }
+if (-not $py) { Fail 'Python 3.8+ not found. Install Python 3.8+ (python.org) and retry.' }
 Say "python: $py"
 
-if ($Dest -ne $src) {
-  New-Item -ItemType Directory -Force -Path $Dest | Out-Null
+if (-not [string]::Equals($destFull, $src, [System.StringComparison]::OrdinalIgnoreCase)) {
+  New-Item -ItemType Directory -Force -Path $destFull | Out-Null
   $robocopy = Join-Path $env:SystemRoot 'System32\robocopy.exe'
-  $rcArgs = @($src, $Dest, '/E', '/NFL', '/NDL', '/NJH', '/NJS', '/NP',
+  $rcArgs = @($src, $destFull, '/E', '/NFL', '/NDL', '/NJH', '/NJS', '/NP',
               '/XD', '.git', 'node_modules', '/XF', 'bridge-token.txt', '*.bak-*')
   & $robocopy @rcArgs | Out-Null
   if ($LASTEXITCODE -ge 8) { Fail "robocopy failed with exit code $LASTEXITCODE" }
-  Say "installed into: $Dest"
+  Say "installed into: $destFull"
 }
 
-$relayDir = Join-Path $Dest 'chrome-cdp\agent-bridge'
+$relayDir = Join-Path $destFull 'chrome-cdp\agent-bridge'
 $extDir   = Join-Path $relayDir 'extension'
 if (-not (Test-Path -LiteralPath (Join-Path $relayDir 'server.py'))) { Fail "server.py missing under $relayDir" }
 if (-not (Test-Path -LiteralPath (Join-Path $extDir 'manifest.json'))) { Fail "extension manifest missing under $extDir" }
+
+$deployFile = Join-Path $relayDir 'deployment.txt'
+if (-not (Test-Path -LiteralPath $deployFile)) {
+  $deployLabel = if ([string]::Equals($destFull, $src, [System.StringComparison]::OrdinalIgnoreCase)) { 'source' } else { 'installed' }
+  [System.IO.File]::WriteAllText($deployFile, "$deployLabel`n", (New-Object System.Text.UTF8Encoding($false)))
+}
 
 $tokenFile = Join-Path $relayDir 'bridge-token.txt'
 $reuse = $false
@@ -82,8 +104,41 @@ if (-not $reuse) {
 }
 Copy-Item -LiteralPath $tokenFile -Destination (Join-Path $extDir 'bridge-token.txt') -Force
 
+function Stop-ExistingRelay {
+  $pids = New-Object System.Collections.Generic.HashSet[int]
+  if (Get-Command Get-NetTCPConnection -ErrorAction SilentlyContinue) {
+    $conns = Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort 9231 -State Listen -ErrorAction SilentlyContinue
+    foreach ($c in $conns) {
+      if ($c.OwningProcess -gt 0) { [void]$pids.Add([int]$c.OwningProcess) }
+    }
+  } else {
+    $lines = netstat -ano | Select-String -Pattern ':9231\s+.*LISTENING\s+(\d+)'
+    foreach ($m in $lines) {
+      $procId = [int]$m.Matches[0].Groups[1].Value
+      if ($procId -gt 0) { [void]$pids.Add($procId) }
+    }
+  }
+  foreach ($procId in $pids) {
+    try {
+      $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $procId" -ErrorAction SilentlyContinue
+      if ($proc -and $proc.CommandLine -like '*server.py*') {
+        Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
+      }
+    } catch {}
+  }
+  for ($i = 0; $i -lt 15; $i++) {
+    try {
+      Invoke-RestMethod -Uri 'http://127.0.0.1:9231/health' -TimeoutSec 1 | Out-Null
+      Start-Sleep -Milliseconds 200
+    } catch {
+      break
+    }
+  }
+}
+
 if (-not $NoStart) {
-  & (Join-Path $Dest 'start-agent-bridge.cmd') | Out-Null
+  Stop-ExistingRelay
+  & (Join-Path $destFull 'start-agent-bridge.cmd') | Out-Null
   $healthy = $false
   $h = $null
   for ($i = 0; $i -lt 20; $i++) {
@@ -103,9 +158,10 @@ if (-not $NoAutostart) {
   $startup = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup'
   New-Item -ItemType Directory -Force -Path $startup | Out-Null
   $vbs = Join-Path $startup 'agent-bridge.vbs'
-  $cmd = Join-Path $Dest 'start-agent-bridge.cmd'
+  $cmd = (Join-Path $destFull 'start-agent-bridge.cmd') -replace '"', '""'
   $body = 'Set sh = CreateObject("WScript.Shell")' + "`r`n" + 'sh.Run """' + $cmd + '""", 0, False' + "`r`n"
-  [System.IO.File]::WriteAllText($vbs, $body, (New-Object System.Text.UTF8Encoding($false)))
+  # Windows Script Host reads .vbs in the active system ANSI codepage (e.g. GBK on zh-CN)
+  [System.IO.File]::WriteAllText($vbs, $body, [System.Text.Encoding]::Default)
   Say "autostart: $vbs"
 }
 
