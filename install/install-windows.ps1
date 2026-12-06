@@ -103,6 +103,9 @@ if (-not $reuse) {
   Say "token: generated $tokenFile"
 }
 Copy-Item -LiteralPath $tokenFile -Destination (Join-Path $extDir 'bridge-token.txt') -Force
+$userTokenDir = Join-Path $env:LOCALAPPDATA 'dsh-agent-bridge'
+New-Item -ItemType Directory -Force -Path $userTokenDir | Out-Null
+Copy-Item -LiteralPath $tokenFile -Destination (Join-Path $userTokenDir 'bridge-token.txt') -Force
 
 function Stop-ExistingRelay {
   $pids = New-Object System.Collections.Generic.HashSet[int]

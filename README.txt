@@ -1,4 +1,4 @@
-DSH Agent Bridge 0.4.0 / Chrome extension 1.3.0 / relay 0.4.0
+DSH Agent Bridge 1.0.0 / Chrome extension 1.4.0 / relay 1.0.0
 =============================================================
 
 A local-only bridge that lets a DSH agent drive tabs in your own Chrome, using
@@ -9,7 +9,7 @@ Layout
   manifest.json ................ compatibility alias (root-unpacked loading)
   chrome-cdp/agent-bridge/ ..... relay server.py, token, unpacked extension
     extension/ ................. canonical extension folder for chrome://extensions
-  dsh-agent-bridge/ ............ DSH bundle: package.json, patch, 26 browser_* tools
+  dsh-agent-bridge/ ............ DSH bundle: package.json, patch, 30 browser_* tools
   install/install-windows.ps1 .. one-click installer/upgrader (Windows 10/11/Server)
   install/install-unix.sh ...... one-click installer/upgrader (macOS + Linux)
   start-agent-bridge.cmd ....... Windows relay launcher (idempotent)

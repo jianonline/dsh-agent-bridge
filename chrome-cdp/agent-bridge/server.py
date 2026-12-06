@@ -7,6 +7,7 @@ The agent posts to POST /cmd and blocks until the result comes back.
 """
 import hmac
 import json
+import math
 import os
 import queue
 import re
@@ -18,10 +19,22 @@ from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-PORT = 9231
-VERSION = "0.4.0"
+PORT = int(os.environ.get("DSH_AGENT_BRIDGE_PORT") or "9231")
+VERSION = "1.0.0"
 MAX_BODY_BYTES = 32 * 1024 * 1024  # 32 MB for base64 screenshots/uploads
+EXTENSION_ONLINE_WINDOW_SECS = 30.0
 _HERE = Path(__file__).resolve().parent
+
+
+def _parse_wait(raw, default, min_val=1.0, max_val=180.0):
+    """Parse and clamp a timeout/wait value safely."""
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if math.isnan(val) or math.isinf(val):
+        return default
+    return max(min_val, min(max_val, val))
 
 
 def _deployment_name():
@@ -79,7 +92,7 @@ _pending = queue.Queue()
 _results = {}
 _cond = threading.Condition()
 _stats_lock = threading.Lock()
-_stats = {"polls": 0, "cmds": 0, "last_poll": 0}
+_stats = {"polls": 0, "cmds": 0, "expired": 0, "last_poll": 0}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -161,28 +174,48 @@ class Handler(BaseHTTPRequestHandler):
             origin = self.headers.get("Origin")
             if origin and not _EXTENSION_ORIGIN.fullmatch(origin):
                 return self._json({"ok": False, "error": "origin not allowed"}, 403)
+            now = time.time()
             with _stats_lock:
                 stats_snap = dict(_stats)
-            return self._json({"ok": True, "version": VERSION, "deployment": DEPLOYMENT, "serverDir": str(Path(__file__).resolve().parent), "ts": time.time(), "stats": stats_snap})
+            last_poll = stats_snap.get("last_poll", 0)
+            ext_connected = bool(last_poll and (now - last_poll) < EXTENSION_ONLINE_WINDOW_SECS)
+            return self._json({
+                "ok": True,
+                "version": VERSION,
+                "deployment": DEPLOYMENT,
+                "serverDir": str(Path(__file__).resolve().parent),
+                "ts": now,
+                "extensionConnected": ext_connected,
+                "stats": stats_snap,
+            })
         if u.path == "/poll":
             if not self._authorized(u.path):
                 return
             with _stats_lock:
                 _stats["polls"] += 1
                 _stats["last_poll"] = time.time()
-            wait = float((q.get("wait") or ["20"])[0])
-            try:
-                cmd = _pending.get(timeout=wait)
-            except queue.Empty:
-                return self._json({"none": True})
-            with _stats_lock:
-                _stats["cmds"] += 1
-            return self._json(cmd)
+            wait = _parse_wait((q.get("wait") or ["20"])[0], 20.0, 0.1, 60.0)
+            poll_deadline = time.time() + wait
+            while True:
+                remaining = poll_deadline - time.time()
+                if remaining <= 0:
+                    return self._json({"none": True})
+                try:
+                    cmd_deadline, cmd = _pending.get(timeout=remaining)
+                except queue.Empty:
+                    return self._json({"none": True})
+                if time.time() > cmd_deadline:
+                    with _stats_lock:
+                        _stats["expired"] += 1
+                    continue
+                with _stats_lock:
+                    _stats["cmds"] += 1
+                return self._json(cmd)
         if u.path == "/result":
             if not self._authorized(u.path):
                 return
             cid = (q.get("id") or [""])[0]
-            wait = float((q.get("wait") or ["30"])[0])
+            wait = _parse_wait((q.get("wait") or ["30"])[0], 30.0, 0.1, 180.0)
             with _cond:
                 deadline = time.time() + wait
                 while cid not in _results and time.time() < deadline:
@@ -203,19 +236,23 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": False, "error": f"invalid request body: {exc}"}, 400)
         if u.path == "/cmd":
             cid = payload.get("id") or uuid.uuid4().hex
-            cmd = {"id": cid,
-                   "action": payload.get("action"),
-                   "params": payload.get("params") or {}}
-            _pending.put(cmd)
-            wait = float(payload.get("wait", 90))
+            wait = _parse_wait(payload.get("wait", 90), 90.0, 0.5, 240.0)
+            deadline = time.time() + wait
+            cmd = {
+                "id": cid,
+                "action": payload.get("action"),
+                "params": payload.get("params") or {},
+            }
+            _pending.put((deadline, cmd))
             with _cond:
-                deadline = time.time() + wait
                 while cid not in _results and time.time() < deadline:
                     _cond.wait(0.2)
                 res = _results.pop(cid, None)
             if res is None:
-                return self._json({"ok": False,
-                                   "error": "no response from extension (loaded? enabled? bridge reachable?)"})
+                return self._json({
+                    "ok": False,
+                    "error": "no response from extension (loaded? enabled? bridge reachable?)",
+                })
             return self._json(res)
         if u.path == "/result":
             cid = payload.get("id")

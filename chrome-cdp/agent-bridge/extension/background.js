@@ -3,10 +3,44 @@
 // (CDP) API, and posts the result back. Local-only: 127.0.0.1:9231.
 
 const BRIDGE = "http://127.0.0.1:9231";
+const MAX_CONSOLE_ENTRIES = 100;
+const MAX_NETWORK_ENTRIES = 50;
+const MAX_PENDING_REQUESTS = 200;
+
 let polling = false;
 let tokenPromise;
+let badgeState = null;
+
 const nextRefByTab = new Map();
 const attachingByTab = new Map();
+const domainsEnabledByTab = new Set();
+const dialogsByTab = new Map();
+const dialogPolicyByTab = new Map();
+const consoleByTab = new Map();
+const networkByTab = new Map();
+const pendingRequestsByTab = new Map();
+
+function pushRing(map, tabId, entry, limit) {
+  let list = map.get(tabId);
+  if (!list) {
+    list = [];
+    map.set(tabId, list);
+  }
+  list.push(entry);
+  if (list.length > limit) list.splice(0, list.length - limit);
+}
+
+function setBadge(connected) {
+  const next = connected ? "ON" : "OFF";
+  if (badgeState === next) return;
+  badgeState = next;
+  try {
+    if (chrome.action && chrome.action.setBadgeText) {
+      chrome.action.setBadgeText({ text: next });
+      chrome.action.setBadgeBackgroundColor({ color: connected ? "#16a34a" : "#dc2626" });
+    }
+  } catch (_) {}
+}
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   for (const key of Array.from(nextRefByTab.keys())) {
@@ -15,6 +49,161 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     }
   }
   attachingByTab.delete(tabId);
+  domainsEnabledByTab.delete(tabId);
+  dialogsByTab.delete(tabId);
+  dialogPolicyByTab.delete(tabId);
+  consoleByTab.delete(tabId);
+  networkByTab.delete(tabId);
+  pendingRequestsByTab.delete(tabId);
+});
+
+chrome.debugger.onDetach.addListener((source) => {
+  const tabId = source && source.tabId;
+  if (tabId == null) return;
+  domainsEnabledByTab.delete(tabId);
+  dialogsByTab.delete(tabId);
+  pendingRequestsByTab.delete(tabId);
+});
+
+chrome.debugger.onEvent.addListener((source, method, params) => {
+  const tabId = source && source.tabId;
+  if (tabId == null) return;
+
+  if (method === "Page.javascriptDialogOpening") {
+    const info = {
+      type: params.type || "alert",
+      message: String(params.message || ""),
+      url: String(params.url || ""),
+      defaultPrompt: params.defaultPrompt != null ? String(params.defaultPrompt) : "",
+      hasBrowserHandler: !!params.hasBrowserHandler,
+      openedAt: Date.now(),
+    };
+    dialogsByTab.set(tabId, info);
+    const policy = dialogPolicyByTab.get(tabId);
+    if (policy && (policy.mode === "accept" || policy.mode === "dismiss")) {
+      const accept = policy.mode === "accept";
+      const handleParams = { accept };
+      if (accept && policy.promptText !== undefined) {
+        handleParams.promptText = String(policy.promptText);
+      }
+      send(tabId, "Page.handleJavaScriptDialog", handleParams)
+        .then(() => dialogsByTab.delete(tabId))
+        .catch(() => {});
+    }
+    return;
+  }
+
+  if (method === "Page.javascriptDialogClosed") {
+    dialogsByTab.delete(tabId);
+    return;
+  }
+
+  if (method === "Runtime.consoleAPICalled") {
+    const args = Array.isArray(params.args) ? params.args : [];
+    const text = args
+      .map((a) => {
+        if (a.value !== undefined) return typeof a.value === "string" ? a.value : JSON.stringify(a.value);
+        return a.description || a.type || "";
+      })
+      .join(" ")
+      .slice(0, 1000);
+    const frame = params.stackTrace && params.stackTrace.callFrames && params.stackTrace.callFrames[0];
+    pushRing(
+      consoleByTab,
+      tabId,
+      {
+        level: params.type || "log",
+        text,
+        url: frame ? frame.url || "" : "",
+        line: frame ? (frame.lineNumber || 0) + 1 : 0,
+        ts: Date.now(),
+      },
+      MAX_CONSOLE_ENTRIES,
+    );
+    return;
+  }
+
+  if (method === "Runtime.exceptionThrown") {
+    const d = params.exceptionDetails || {};
+    const text = String((d.exception && d.exception.description) || d.text || "uncaught exception").slice(0, 1000);
+    pushRing(
+      consoleByTab,
+      tabId,
+      {
+        level: "error",
+        text,
+        url: d.url || "",
+        line: d.lineNumber != null ? d.lineNumber + 1 : 0,
+        ts: Date.now(),
+      },
+      MAX_CONSOLE_ENTRIES,
+    );
+    return;
+  }
+
+  if (method === "Network.requestWillBeSent") {
+    if (!params.requestId || !params.request) return;
+    let reqs = pendingRequestsByTab.get(tabId);
+    if (!reqs) {
+      reqs = new Map();
+      pendingRequestsByTab.set(tabId, reqs);
+    }
+    reqs.set(params.requestId, {
+      url: String(params.request.url || "").slice(0, 500),
+      method: params.request.method || "GET",
+      type: params.type || "",
+    });
+    if (reqs.size > MAX_PENDING_REQUESTS) {
+      const oldest = reqs.keys().next().value;
+      if (oldest !== undefined) reqs.delete(oldest);
+    }
+    return;
+  }
+
+  if (method === "Network.responseReceived") {
+    const reqs = pendingRequestsByTab.get(tabId);
+    const meta = reqs ? reqs.get(params.requestId) : null;
+    if (reqs) reqs.delete(params.requestId);
+    const resp = params.response || {};
+    const status = Number(resp.status || 0);
+    if (status >= 400) {
+      pushRing(
+        networkByTab,
+        tabId,
+        {
+          url: String(resp.url || (meta && meta.url) || "").slice(0, 500),
+          method: (meta && meta.method) || "GET",
+          status,
+          statusText: String(resp.statusText || ""),
+          errorText: "",
+          type: params.type || (meta && meta.type) || "",
+          ts: Date.now(),
+        },
+        MAX_NETWORK_ENTRIES,
+      );
+    }
+    return;
+  }
+
+  if (method === "Network.loadingFailed") {
+    const reqs = pendingRequestsByTab.get(tabId);
+    const meta = reqs ? reqs.get(params.requestId) : null;
+    if (reqs) reqs.delete(params.requestId);
+    pushRing(
+      networkByTab,
+      tabId,
+      {
+        url: (meta && meta.url) || "",
+        method: (meta && meta.method) || "GET",
+        status: 0,
+        statusText: "",
+        errorText: String(params.errorText || (params.canceled ? "canceled" : "loadingFailed")),
+        type: params.type || (meta && meta.type) || "",
+        ts: Date.now(),
+      },
+      MAX_NETWORK_ENTRIES,
+    );
+  }
 });
 
 async function getBridgeToken() {
@@ -51,6 +240,52 @@ async function bridgeFetch(path, init = {}) {
 const tabsQuery = (q) => new Promise((r) => chrome.tabs.query(q || {}, r));
 const tabsUpdate = (id, p) => new Promise((r) => chrome.tabs.update(id, p, r));
 const tabsCreate = (p) => new Promise((r) => chrome.tabs.create(p, r));
+const tabsGet = (id) =>
+  new Promise((resolve) => {
+    chrome.tabs.get(id, (tab) => {
+      if (chrome.runtime.lastError) resolve(null);
+      else resolve(tab || null);
+    });
+  });
+
+function waitForTabComplete(tabId, timeoutMs = 15000) {
+  const budget = Number.isInteger(timeoutMs) && timeoutMs > 0 ? Math.min(180000, timeoutMs) : 15000;
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (loaded) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      chrome.tabs.onRemoved.removeListener(onRemoved);
+      resolve({ loaded });
+    };
+    const onUpdated = (id, info) => {
+      if (id === tabId && info.status === "complete") finish(true);
+    };
+    const onRemoved = (id) => {
+      if (id === tabId) finish(false);
+    };
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.onRemoved.addListener(onRemoved);
+    const timer = setTimeout(() => finish(false), budget);
+    setTimeout(async () => {
+      if (settled) return;
+      const cur = await tabsGet(tabId);
+      if (cur && cur.status === "complete") finish(true);
+    }, 150);
+  });
+}
+
+async function enableDomains(tabId) {
+  if (domainsEnabledByTab.has(tabId)) return;
+  domainsEnabledByTab.add(tabId);
+  await Promise.allSettled([
+    send(tabId, "Page.enable", {}),
+    send(tabId, "Runtime.enable", {}),
+    send(tabId, "Network.enable", {}),
+  ]);
+}
 
 async function attach(tabId) {
   if (attachingByTab.has(tabId)) {
@@ -59,8 +294,11 @@ async function attach(tabId) {
   const task = (async () => {
     const targets = await chrome.debugger.getTargets();
     const t = targets.find((x) => x.tabId === tabId);
-    if (t && t.attached) return;
-    await chrome.debugger.attach({ tabId }, "1.3");
+    if (!t || !t.attached) {
+      domainsEnabledByTab.delete(tabId);
+      await chrome.debugger.attach({ tabId }, "1.3");
+    }
+    await enableDomains(tabId);
   })().finally(() => {
     attachingByTab.delete(tabId);
   });
@@ -190,7 +428,7 @@ async function evaluateIn(tabId, expression, frameId) {
   return r.result ? r.result.value : undefined;
 }
 
-/** Evaluate and keep the remote object alive (needed for DOM.setFileInputFiles). */
+/** Evaluate and keep the remote object alive (needed for DOM.setFileInputFiles / DOM.getContentQuads). */
 async function evaluateHandleIn(tabId, expression, frameId) {
   const contextId = frameId ? await frameContext(tabId, frameId) : undefined;
   const r = await send(tabId, "Runtime.evaluate", {
@@ -207,7 +445,7 @@ async function evaluateHandleIn(tabId, expression, frameId) {
   return r.result || {};
 }
 
-/** Locate a click target (ref or selector) inside a frame, returning its viewport centre. */
+/** Locate a click target (ref or selector) inside the main frame, returning its viewport centre. */
 function targetExpr(p) {
   if (Number.isInteger(p.ref)) {
     return `(() => {
@@ -231,12 +469,34 @@ function targetExpr(p) {
   return null;
 }
 
+/** Locate a target element (ref or selector) and return the element itself after scrolling it into view. */
+function targetElementExpr(p) {
+  if (Number.isInteger(p.ref)) {
+    return `(() => {
+      const s = window["__dshAgentBridgeRefState_v1"];
+      const e = s && s.byRef.get(${Number(p.ref)});
+      if (!e || !e.isConnected) return null;
+      e.scrollIntoView({behavior: "instant", block: "center", inline: "center"});
+      return e;
+    })()`;
+  }
+  if (p.selector) {
+    return `(() => {
+      const e = document.querySelector(${sel(p.selector)});
+      if (!e) return null;
+      e.scrollIntoView({behavior: "instant", block: "center", inline: "center"});
+      return e;
+    })()`;
+  }
+  return null;
+}
+
 /**
  * Viewport-space centre of a click target. The main frame keeps the cheap JS
- * path; nested frames go through the DOM agent, whose quad coordinates are
- * always in the top frame's viewport. A child-frame getBoundingClientRect is
- * relative to that child frame, so feeding it to Input events would click next
- * to the real element.
+ * path; nested frames resolve the element handle directly in the frame's
+ * execution context and query DOM.getContentQuads({ objectId }), whose quad
+ * coordinates are always in the top frame's viewport without requiring
+ * DOM.getFrameOwner or mutating page attributes.
  */
 async function targetBox(tabId, frame, p) {
   const fid = evalFrameId(frame);
@@ -249,68 +509,26 @@ async function targetBox(tabId, frame, p) {
     }
     return box;
   }
-  const owner = await send(tabId, "DOM.getFrameOwner", { frameId: fid });
-  if (!owner || !owner.nodeId) throw new Error("frame owner element not found");
-  await send(tabId, "DOM.requestChildNodes", { nodeId: owner.nodeId, pierce: true, depth: 2 });
-  const desc = await send(tabId, "DOM.describeNode", { nodeId: owner.nodeId, pierce: true, depth: 2 });
-  const docNode = desc && desc.node && desc.node.contentDocument;
-  if (!docNode || !docNode.nodeId) throw new Error("frame content document not exposed");
-  let selector;
-  let mark = null;
-  if (Number.isInteger(p.ref)) {
-    mark = "dsh-dom-ref-" + Number(p.ref) + "-" + Date.now().toString(36);
-    const ok = await evaluateIn(
-      tabId,
-      `(() => {
-        const s = window["__dshAgentBridgeRefState_v1"];
-        const e = s && s.byRef.get(${Number(p.ref)});
-        if (!e || !e.isConnected) return false;
-        e.scrollIntoView({behavior: "instant", block: "center", inline: "center"});
-        e.setAttribute("data-dsh-dom-ref", ${JSON.stringify(mark)});
-        return true;
-      })()`,
-      fid,
-    );
-    if (!ok) throw new Error(`stale or unknown ref: ${p.ref}`);
-    selector = `[data-dsh-dom-ref="${mark}"]`;
-  } else if (p.selector) {
-    selector = String(p.selector);
-    await evaluateIn(
-      tabId,
-      `(() => {
-        const e = document.querySelector(${sel(selector)});
-        if (e) e.scrollIntoView({behavior: "instant", block: "center", inline: "center"});
-      })()`,
-      fid,
-    ).catch(() => {});
-  } else {
-    throw new Error("target needs ref from snapshot or selector");
-  }
-  let nodeId;
-  try {
-    const q = await send(tabId, "DOM.querySelector", { nodeId: docNode.nodeId, selector });
-    nodeId = q && q.nodeId;
-  } finally {
-    if (mark) {
-      await evaluateIn(
-        tabId,
-        `(() => { const e = document.querySelector('[data-dsh-dom-ref="${mark}"]'); if (e) e.removeAttribute("data-dsh-dom-ref"); })()`,
-        fid,
-      ).catch(() => {});
-    }
-  }
-  if (!nodeId) {
+  const elExpr = targetElementExpr(p);
+  if (!elExpr) throw new Error("target needs ref from snapshot or selector");
+  const handle = await evaluateHandleIn(tabId, elExpr, fid);
+  if (!handle || !handle.objectId) {
     throw new Error(Number.isInteger(p.ref) ? `stale or unknown ref: ${p.ref}` : `selector not found: ${p.selector}`);
   }
-  const r = await send(tabId, "DOM.getContentQuads", { nodeId });
-  const list = r && r.quads;
-  if (!list || !list.length) throw new Error("target has no layout box (is it rendered?)");
-  let x = 0, y = 0;
-  for (const quad of list) {
-    x += (quad[0] + quad[2] + quad[4] + quad[6]) / 4;
-    y += (quad[1] + quad[3] + quad[5] + quad[7]) / 4;
+  try {
+    const r = await send(tabId, "DOM.getContentQuads", { objectId: handle.objectId });
+    const list = r && r.quads;
+    if (!list || !list.length) throw new Error("target has no layout box (is it rendered?)");
+    let x = 0;
+    let y = 0;
+    for (const quad of list) {
+      x += (quad[0] + quad[2] + quad[4] + quad[6]) / 4;
+      y += (quad[1] + quad[3] + quad[5] + quad[7]) / 4;
+    }
+    return { x: x / list.length, y: y / list.length };
+  } finally {
+    await send(tabId, "Runtime.releaseObject", { objectId: handle.objectId }).catch(() => {});
   }
-  return { x: x / list.length, y: y / list.length };
 }
 
 function copyFrameParams(src, dst) {
@@ -360,14 +578,26 @@ async function execute(cmd) {
     case "goto": {
       const t = await pickTab(p);
       if (!t) throw new Error("no matching tab");
+      const wait = p.waitUntil === "load" || p.waitUntil === "complete" || p.waitUntil === true;
+      const waitTask = wait ? waitForTabComplete(t.id, p.timeoutMs) : null;
       await tabsUpdate(t.id, { url: p.url });
+      if (waitTask) {
+        const res = await waitTask;
+        return { id: t.id, url: p.url, loaded: res.loaded };
+      }
       return { id: t.id, url: p.url };
     }
 
     case "reload": {
       const t = await pickTab(p);
       if (!t) throw new Error("no matching tab");
+      const wait = p.waitUntil === "load" || p.waitUntil === "complete" || p.waitUntil === true;
+      const waitTask = wait ? waitForTabComplete(t.id, p.timeoutMs) : null;
       await new Promise((r) => chrome.tabs.reload(t.id, {}, r));
+      if (waitTask) {
+        const res = await waitTask;
+        return { reloaded: t.id, loaded: res.loaded };
+      }
       return { reloaded: t.id };
     }
 
@@ -405,6 +635,7 @@ async function execute(cmd) {
       const refScopeKey = `${t.id}:${frame.frameId}`;
       const max = Number.isInteger(p.max) ? Math.min(500, Math.max(1, p.max)) : 150;
       const diff = p.diff === true;
+      const filterNeedle = typeof p.filter === "string" ? p.filter.trim().toLowerCase() : "";
       const firstRef = nextRefByTab.get(refScopeKey) || 1;
       const data = await evaluateIn(
         t.id,
@@ -412,7 +643,7 @@ async function execute(cmd) {
           const key = "__dshAgentBridgeRefState_v1";
           let state = window[key];
           if (!state || !(state.byElement instanceof WeakMap) || !(state.byRef instanceof Map)) {
-            state = { next: ${firstRef}, byElement: new WeakMap(), byRef: new Map(), lastSig: new Map() };
+            state = { next: ${firstRef}, byElement: new WeakMap(), byRef: new Map(), lastSig: new Map(), hasBaseline: false };
             Object.defineProperty(window, key, { value: state, writable: true, configurable: true });
           }
           if (!(state.lastSig instanceof Map)) state.lastSig = new Map();
@@ -423,16 +654,33 @@ async function execute(cmd) {
             }
           }
           const selector = 'a[href],button,input:not([type="hidden"]),textarea,select,[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="switch"],[role="tab"],[role="menuitem"],[role="option"],[contenteditable="true"],[tabindex]:not([tabindex="-1"])';
-          const candidates = Array.from(document.querySelectorAll(selector));
+          const seen = new Set();
+          const candidates = [];
+          const shadowRoots = [];
+          const walkTree = (root) => {
+            if (!root || !root.querySelectorAll) return;
+            for (const el of root.querySelectorAll(selector)) {
+              if (!seen.has(el)) {
+                seen.add(el);
+                candidates.push(el);
+              }
+            }
+            for (const el of root.querySelectorAll("*")) {
+              if (el.shadowRoot) {
+                shadowRoots.push(el.shadowRoot);
+                walkTree(el.shadowRoot);
+              }
+            }
+          };
+          walkTree(document);
           const visible = candidates.filter((e) => {
             const style = getComputedStyle(e);
             const rect = e.getBoundingClientRect();
             return !e.hidden && !e.closest('[aria-hidden="true"]') && style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity) !== 0 && rect.width > 0 && rect.height > 0;
           });
-          const sliced = visible.slice(0, ${max});
-          const nodes = [];
+          const allNodes = [];
           const sigs = [];
-          for (const e of sliced) {
+          for (const e of visible) {
             let ref = state.byElement.get(e);
             if (!ref) {
               ref = state.next++;
@@ -442,7 +690,8 @@ async function execute(cmd) {
             const tag = e.tagName.toLowerCase();
             const role = e.getAttribute("role");
             const kind = role || (tag === "a" ? "link" : tag === "button" ? "button" : tag === "input" ? (e.type === "checkbox" || e.type === "radio" ? e.type : e.type === "submit" || e.type === "button" ? "button" : "input") : tag === "textarea" ? "textarea" : tag === "select" ? "select" : e.isContentEditable ? "contenteditable" : "widget");
-            const labelledBy = (e.getAttribute("aria-labelledby") || "").split(" ").filter(Boolean).map((id) => document.getElementById(id)).filter(Boolean).map((n) => n.innerText || n.textContent || "").join(" ");
+            const rootNode = e.getRootNode && e.getRootNode();
+            const labelledBy = (e.getAttribute("aria-labelledby") || "").split(" ").filter(Boolean).map((id) => (rootNode && rootNode.getElementById ? rootNode.getElementById(id) : null) || document.getElementById(id)).filter(Boolean).map((n) => n.innerText || n.textContent || "").join(" ");
             const labels = e.labels ? Array.from(e.labels).map((n) => n.innerText || n.textContent || "").join(" ") : "";
             const name = String(e.getAttribute("aria-label") || labelledBy || labels || e.innerText || e.textContent || e.getAttribute("placeholder") || e.title || e.getAttribute("alt") || "").trim().slice(0, 200);
             const out = { ref, kind, name };
@@ -452,28 +701,76 @@ async function execute(cmd) {
             out.readonly = !!e.readOnly;
             out.disabled = !!e.disabled;
             if (e.getAttribute("aria-expanded") !== null) out.expanded = e.getAttribute("aria-expanded") === "true";
-            nodes.push(out);
-            sigs.push(JSON.stringify([kind, name, out.value || "", out.href || "", out.checked ? 1 : 0]));
+            allNodes.push(out);
+            sigs.push(JSON.stringify([
+              kind,
+              name,
+              out.value || "",
+              out.href || "",
+              out.checked ? 1 : 0,
+              out.readonly ? 1 : 0,
+              out.disabled ? 1 : 0,
+              out.expanded === undefined ? -1 : (out.expanded ? 1 : 0),
+            ]));
           }
-          const currentRefs = new Set(nodes.map((n) => n.ref));
-          const nextSig = new Map(nodes.map((n, i) => [n.ref, sigs[i]]));
-          const removed = [...state.lastSig.entries()].filter(([r]) => !currentRefs.has(r)).map(([r]) => r);
-          let finalNodes = nodes;
+          const currentRefs = new Set(allNodes.map((n) => n.ref));
+          const nextSig = new Map(allNodes.map((n, i) => [n.ref, sigs[i]]));
+          const hadBaseline = state.hasBaseline === true;
+          const removed = hadBaseline ? [...state.lastSig.entries()].filter(([r]) => !currentRefs.has(r)).map(([r]) => r) : [];
+          let workingNodes = allNodes;
+          let changedCount = null;
           if (${diff}) {
-            finalNodes = nodes.filter((n, i) => !state.lastSig.has(n.ref) || state.lastSig.get(n.ref) !== sigs[i]);
+            if (!hadBaseline) {
+              workingNodes = [];
+            } else {
+              workingNodes = allNodes.filter((n, i) => !state.lastSig.has(n.ref) || state.lastSig.get(n.ref) !== sigs[i]);
+            }
+            changedCount = workingNodes.length;
           }
           state.lastSig = nextSig;
+          state.hasBaseline = true;
+          const needle = ${JSON.stringify(filterNeedle)};
+          let filtered = 0;
+          if (needle) {
+            const beforeLen = workingNodes.length;
+            workingNodes = workingNodes.filter((n) =>
+              [n.name, n.href, n.selector, n.kind].some((field) => String(field ?? "").toLowerCase().includes(needle))
+            );
+            filtered = beforeLen - workingNodes.length;
+          }
+          const totalAfterFilter = workingNodes.length;
+          const finalNodes = workingNodes.slice(0, ${max});
+          const truncated = totalAfterFilter > ${max};
           const context = [];
           if (${p.text === true}) {
             const addContext = (kind, value) => {
               const text = String(value || "").replace(/\\s+/g, " ").trim().slice(0, 300);
               if (text && context.length < 80) context.push({kind, text});
             };
-            for (const e of document.querySelectorAll("h1,h2,h3,h4,h5,h6")) addContext("heading", e.innerText || e.textContent);
-            for (const e of document.querySelectorAll("label")) addContext("label", e.innerText || e.textContent);
-            for (const e of document.querySelectorAll("th")) addContext("table-header", e.innerText || e.textContent);
+            const roots = [document, ...shadowRoots];
+            for (const root of roots) {
+              for (const e of root.querySelectorAll("h1,h2,h3,h4,h5,h6")) addContext("heading", e.innerText || e.textContent);
+              for (const e of root.querySelectorAll("label")) addContext("label", e.innerText || e.textContent);
+              for (const e of root.querySelectorAll("th")) addContext("table-header", e.innerText || e.textContent);
+            }
           }
-          return { tabId: ${t.id}, frameId: ${JSON.stringify(frame.frameId)}, url: location.href, title: document.title, total: ${diff} ? finalNodes.length : visible.length, nodes: finalNodes, changed: ${diff} ? finalNodes.length : null, removed, truncated: visible.length > ${max}, iframes: document.querySelectorAll("iframe").length, refs: true, nextRef: state.next, context };
+          return {
+            tabId: ${t.id},
+            frameId: ${JSON.stringify(frame.frameId)},
+            url: location.href,
+            title: document.title,
+            total: ${diff} ? totalAfterFilter : (needle ? totalAfterFilter : visible.length),
+            nodes: finalNodes,
+            changed: changedCount,
+            removed,
+            filtered,
+            truncated,
+            iframes: document.querySelectorAll("iframe").length,
+            shadowRoots: shadowRoots.length,
+            refs: true,
+            nextRef: state.next,
+            context,
+          };
         })()`,
         fid,
       );
@@ -703,18 +1000,41 @@ async function execute(cmd) {
         );
         if (!ok) throw new Error("selector not found: " + p.selector);
       }
-      await send(t.id, "Input.insertText", { text: p.text });
-      return { tabId: t.id, frameId: frame.frameId, typed: String(p.text).length };
+      const text = String(p.text ?? "");
+      if (text.length === 0) {
+        for (const type of ["keyDown", "keyUp"]) {
+          await send(t.id, "Input.dispatchKeyEvent", {
+            type,
+            key: "Backspace",
+            code: "Backspace",
+            windowsVirtualKeyCode: 8,
+          });
+        }
+      } else {
+        await send(t.id, "Input.insertText", { text });
+      }
+      return { tabId: t.id, frameId: frame.frameId, typed: text.length };
     }
 
     case "key": {
       const t = await pickTab(p);
       if (!t) throw new Error("no matching tab");
       await attach(t.id);
-      for (const type of ["keyDown", "keyUp"]) {
-        await send(t.id, "Input.dispatchKeyEvent", { type, key: p.key, code: p.code || p.key, windowsVirtualKeyCode: p.vk });
+      const modifiers = Number.isInteger(p.modifiers) ? p.modifiers : 0;
+      const base = {
+        key: p.key,
+        code: p.code || p.key,
+        modifiers,
+      };
+      if (p.vk !== undefined) base.windowsVirtualKeyCode = p.vk;
+      const downParams = { ...base, type: "keyDown" };
+      if (typeof p.text === "string" && p.text.length > 0 && !(modifiers & 7)) {
+        downParams.text = p.text;
+        downParams.unmodifiedText = p.text;
       }
-      return { tabId: t.id, key: p.key };
+      await send(t.id, "Input.dispatchKeyEvent", downParams);
+      await send(t.id, "Input.dispatchKeyEvent", { ...base, type: "keyUp" });
+      return { tabId: t.id, key: p.key, modifiers };
     }
 
     case "hover": {
@@ -858,11 +1178,11 @@ async function execute(cmd) {
       if (!t) throw new Error("no matching tab");
       await attach(t.id);
       const viewport = await evaluate(t.id, "({width: innerWidth, height: innerHeight, deviceScaleFactor: devicePixelRatio, scrollX, scrollY})");
+      const clip = p.clip && typeof p.clip === "object" ? p.clip : null;
       const opts = {
         format: "png",
-        captureBeyondViewport: !!p.full,
+        captureBeyondViewport: !!p.full || !!clip,
       };
-      const clip = p.clip && typeof p.clip === "object" ? p.clip : null;
       if (clip) {
         if (clip.selector) {
           const box = await evaluate(
@@ -912,6 +1232,69 @@ async function execute(cmd) {
       return { tabId: t.id, total: cookies.length, cookies };
     }
 
+    case "dialog": {
+      const t = await pickTab(p);
+      if (!t) throw new Error("no matching tab");
+      await attach(t.id);
+      if (p.policy !== undefined) {
+        const mode = String(p.policy).toLowerCase();
+        if (mode === "manual" || mode === "none" || mode === "") {
+          dialogPolicyByTab.delete(t.id);
+        } else if (mode === "accept" || mode === "dismiss") {
+          dialogPolicyByTab.set(t.id, {
+            mode,
+            promptText: p.promptText !== undefined ? String(p.promptText) : undefined,
+          });
+        } else {
+          throw new Error("dialog policy must be 'accept', 'dismiss', or 'manual'");
+        }
+      }
+      const openDialog = dialogsByTab.get(t.id) || null;
+      let handled = false;
+      if (typeof p.accept === "boolean") {
+        const handleParams = { accept: p.accept };
+        if (p.accept && p.promptText !== undefined) {
+          handleParams.promptText = String(p.promptText);
+        }
+        await send(t.id, "Page.handleJavaScriptDialog", handleParams);
+        dialogsByTab.delete(t.id);
+        handled = true;
+      }
+      const activePolicy = dialogPolicyByTab.get(t.id) || null;
+      return {
+        tabId: t.id,
+        handled,
+        dialog: handled ? openDialog : (dialogsByTab.get(t.id) || null),
+        policy: activePolicy ? activePolicy.mode : "manual",
+      };
+    }
+
+    case "console": {
+      const t = await pickTab(p);
+      if (!t) throw new Error("no matching tab");
+      await attach(t.id);
+      const all = consoleByTab.get(t.id) || [];
+      const level = p.level ? String(p.level).toLowerCase() : "all";
+      const entries = level === "all"
+        ? all.slice()
+        : all.filter((e) => String(e.level || "").toLowerCase() === level);
+      if (p.clear === true) consoleByTab.set(t.id, []);
+      return { tabId: t.id, total: entries.length, entries };
+    }
+
+    case "network": {
+      const t = await pickTab(p);
+      if (!t) throw new Error("no matching tab");
+      await attach(t.id);
+      const all = networkByTab.get(t.id) || [];
+      const flt = p.filter ? String(p.filter).toLowerCase() : "";
+      const entries = flt
+        ? all.filter((e) => String(e.url || "").toLowerCase().includes(flt))
+        : all.slice();
+      if (p.clear === true) networkByTab.set(t.id, []);
+      return { tabId: t.id, total: entries.length, entries };
+    }
+
     case "batch": {
       const tab = await pickTab(p);
       if (!tab) throw new Error("no matching tab");
@@ -921,111 +1304,114 @@ async function execute(cmd) {
       for (let i = 0; i < steps.length; i += 1) {
         const step = steps[i] || {};
         const action = String(step.action || "").toLowerCase();
-        let sub = { action };
+        const sub = { action };
         copyFrameParams(p, sub);
         copyFrameParams(step, sub);
-        let summary;
-        switch (action) {
-          case "click":
-            if (step.ref !== undefined) sub.ref = step.ref;
-            if (step.selector !== undefined) sub.selector = step.selector;
-            if (sub.ref === undefined && sub.selector === undefined) throw new Error("batch click needs ref or selector");
-            summary = `click ${sub.ref !== undefined ? `ref ${sub.ref}` : sub.selector}`;
-            break;
-          case "hover":
-            if (step.ref !== undefined) sub.ref = step.ref;
-            if (step.selector !== undefined) sub.selector = step.selector;
-            if (sub.ref === undefined && sub.selector === undefined) throw new Error("batch hover needs ref or selector");
-            summary = `hover ${sub.ref !== undefined ? `ref ${sub.ref}` : sub.selector}`;
-            break;
-          case "context_click":
-          case "contextclick":
-            sub.action = "contextClick";
-            if (step.ref !== undefined) sub.ref = step.ref;
-            if (step.selector !== undefined) sub.selector = step.selector;
-            if (sub.ref === undefined && sub.selector === undefined) throw new Error("batch context_click needs ref or selector");
-            summary = `context_click ${sub.ref !== undefined ? `ref ${sub.ref}` : sub.selector}`;
-            break;
-          case "drag":
-            sub.from = step.from;
-            sub.to = step.to;
-            if (step.steps !== undefined) sub.steps = step.steps;
-            if (step.holdMs !== undefined) sub.holdMs = step.holdMs;
-            summary = "drag";
-            break;
-          case "type":
-            if (typeof step.text !== "string") throw new Error("batch type needs text");
-            sub.text = step.text;
-            if (step.ref !== undefined) sub.ref = step.ref;
-            if (step.selector !== undefined) sub.selector = step.selector;
-            if (sub.ref === undefined && sub.selector === undefined) throw new Error("batch type needs ref or selector");
-            summary = `type ${step.text.length} chars`;
-            break;
-          case "select_option":
-          case "select":
-            sub.action = "select";
-            if ((step.ref === undefined) === (step.selector === undefined)) throw new Error("batch select needs exactly one of ref or selector");
-            if ((step.value !== undefined) === (step.label !== undefined)) throw new Error("batch select needs exactly one of value or label");
-            if (step.ref !== undefined) sub.ref = step.ref;
-            if (step.selector !== undefined) sub.selector = step.selector;
-            sub.value = step.value;
-            sub.label = step.label;
-            summary = `select ${step.label ?? step.value}`;
-            break;
-          case "check":
-            if ((step.ref === undefined) === (step.selector === undefined)) throw new Error("batch check needs exactly one of ref or selector");
-            if (typeof step.checked !== "boolean") throw new Error("batch check needs a boolean checked");
-            if (step.ref !== undefined) sub.ref = step.ref;
-            if (step.selector !== undefined) sub.selector = step.selector;
-            sub.checked = step.checked;
-            summary = `${step.checked ? "check" : "uncheck"}`;
-            break;
-          case "scroll":
-            sub.deltaX = step.deltaX;
-            sub.deltaY = step.deltaY;
-            sub.x = step.x;
-            sub.y = step.y;
-            summary = `scroll (${step.deltaX ?? 0}, ${step.deltaY ?? 500})`;
-            break;
-          case "click_at":
-          case "clickAt":
-            sub.action = "clickAt";
-            if (!Number.isFinite(step.x) || !Number.isFinite(step.y)) throw new Error("batch click_at needs numeric x and y");
-            sub.x = step.x;
-            sub.y = step.y;
-            summary = `click_at (${step.x}, ${step.y})`;
-            break;
-          case "key":
-            if (typeof step.key !== "string") throw new Error("batch key needs a key name");
-            sub.key = step.key;
-            summary = `press ${step.key}`;
-            break;
-          case "wait_for":
-          case "waitFor":
-            sub.action = "waitFor";
-            if (step.selector === undefined && step.text === undefined && step.url === undefined && step.expression === undefined) {
-              throw new Error("batch wait_for needs selector, text, url, or expression");
-            }
-            if (step.selector !== undefined) sub.selector = step.selector;
-            if (step.text !== undefined) sub.text = step.text;
-            if (step.url !== undefined) sub.url = step.url;
-            if (step.expression !== undefined) sub.expression = step.expression;
-            sub.timeoutMs = Number.isInteger(step.timeoutMs) && step.timeoutMs > 0 ? step.timeoutMs : 15000;
-            summary = "wait_for";
-            break;
-          case "eval":
-            if (typeof step.expr !== "string") throw new Error("batch eval needs expr");
-            sub.expr = step.expr;
-            summary = "eval";
-            break;
-          default:
-            throw new Error(`unknown batch action: ${action}`);
-        }
-        sub.tabId = tab.id;
-        const act = sub.action;
-        const params = { ...sub };
-        delete params.action;
+        let summary = action || `step ${i}`;
         try {
+          switch (action) {
+            case "click":
+              if (step.ref !== undefined) sub.ref = step.ref;
+              if (step.selector !== undefined) sub.selector = step.selector;
+              if (sub.ref === undefined && sub.selector === undefined) throw new Error("batch click needs ref or selector");
+              summary = `click ${sub.ref !== undefined ? `ref ${sub.ref}` : sub.selector}`;
+              break;
+            case "hover":
+              if (step.ref !== undefined) sub.ref = step.ref;
+              if (step.selector !== undefined) sub.selector = step.selector;
+              if (sub.ref === undefined && sub.selector === undefined) throw new Error("batch hover needs ref or selector");
+              summary = `hover ${sub.ref !== undefined ? `ref ${sub.ref}` : sub.selector}`;
+              break;
+            case "context_click":
+            case "contextclick":
+              sub.action = "contextClick";
+              if (step.ref !== undefined) sub.ref = step.ref;
+              if (step.selector !== undefined) sub.selector = step.selector;
+              if (sub.ref === undefined && sub.selector === undefined) throw new Error("batch context_click needs ref or selector");
+              summary = `context_click ${sub.ref !== undefined ? `ref ${sub.ref}` : sub.selector}`;
+              break;
+            case "drag":
+              sub.from = step.from;
+              sub.to = step.to;
+              if (step.steps !== undefined) sub.steps = step.steps;
+              if (step.holdMs !== undefined) sub.holdMs = step.holdMs;
+              summary = "drag";
+              break;
+            case "type":
+              if (typeof step.text !== "string") throw new Error("batch type needs text");
+              sub.text = step.text;
+              if (step.ref !== undefined) sub.ref = step.ref;
+              if (step.selector !== undefined) sub.selector = step.selector;
+              summary = `type ${step.text.length} chars`;
+              break;
+            case "select_option":
+            case "select":
+              sub.action = "select";
+              if ((step.ref === undefined) === (step.selector === undefined)) throw new Error("batch select needs exactly one of ref or selector");
+              if ((step.value !== undefined) === (step.label !== undefined)) throw new Error("batch select needs exactly one of value or label");
+              if (step.ref !== undefined) sub.ref = step.ref;
+              if (step.selector !== undefined) sub.selector = step.selector;
+              sub.value = step.value;
+              sub.label = step.label;
+              summary = `select ${step.label ?? step.value}`;
+              break;
+            case "check":
+              if ((step.ref === undefined) === (step.selector === undefined)) throw new Error("batch check needs exactly one of ref or selector");
+              if (typeof step.checked !== "boolean") throw new Error("batch check needs a boolean checked");
+              if (step.ref !== undefined) sub.ref = step.ref;
+              if (step.selector !== undefined) sub.selector = step.selector;
+              sub.checked = step.checked;
+              summary = `${step.checked ? "check" : "uncheck"}`;
+              break;
+            case "scroll":
+              sub.deltaX = step.deltaX;
+              sub.deltaY = step.deltaY;
+              sub.x = step.x;
+              sub.y = step.y;
+              summary = `scroll (${step.deltaX ?? 0}, ${step.deltaY ?? 500})`;
+              break;
+            case "click_at":
+            case "clickat":
+              sub.action = "clickAt";
+              if (!Number.isFinite(step.x) || !Number.isFinite(step.y)) throw new Error("batch click_at needs numeric x and y");
+              sub.x = step.x;
+              sub.y = step.y;
+              summary = `click_at (${step.x}, ${step.y})`;
+              break;
+            case "key":
+              if (typeof step.key !== "string") throw new Error("batch key needs a key name");
+              sub.key = step.key;
+              if (step.code !== undefined) sub.code = step.code;
+              if (step.vk !== undefined) sub.vk = step.vk;
+              if (step.text !== undefined) sub.text = step.text;
+              if (step.modifiers !== undefined) sub.modifiers = step.modifiers;
+              summary = `press ${step.key}`;
+              break;
+            case "wait_for":
+            case "waitfor":
+              sub.action = "waitFor";
+              if (step.selector === undefined && step.text === undefined && step.url === undefined && step.expression === undefined) {
+                throw new Error("batch wait_for needs selector, text, url, or expression");
+              }
+              if (step.selector !== undefined) sub.selector = step.selector;
+              if (step.text !== undefined) sub.text = step.text;
+              if (step.url !== undefined) sub.url = step.url;
+              if (step.expression !== undefined) sub.expression = step.expression;
+              sub.timeoutMs = Number.isInteger(step.timeoutMs) && step.timeoutMs > 0 ? step.timeoutMs : 15000;
+              summary = "wait_for";
+              break;
+            case "eval":
+              if (typeof step.expr !== "string") throw new Error("batch eval needs expr");
+              sub.expr = step.expr;
+              summary = "eval";
+              break;
+            default:
+              throw new Error(`unknown batch action: ${action}`);
+          }
+          sub.tabId = tab.id;
+          const act = sub.action;
+          const params = { ...sub };
+          delete params.action;
           const data = await execute({ action: act, params });
           done += 1;
           results.push({ ok: true, summary, data });
@@ -1040,6 +1426,9 @@ async function execute(cmd) {
     case "detach": {
       const t = await pickTab(p);
       if (!t) throw new Error("no matching tab");
+      domainsEnabledByTab.delete(t.id);
+      dialogsByTab.delete(t.id);
+      pendingRequestsByTab.delete(t.id);
       await chrome.debugger.detach({ tabId: t.id });
       return { detached: t.id };
     }
@@ -1063,6 +1452,7 @@ async function pollLoop() {
       const res = await bridgeFetch("/poll?wait=20", { cache: "no-store", signal: ctrl.signal });
       if (!res.ok) throw new Error("relay poll failed: " + res.status);
       const cmd = await res.json();
+      setBadge(true);
       backoffMs = 1500;
       if (!cmd || cmd.none) continue;
       let out;
@@ -1078,6 +1468,7 @@ async function pollLoop() {
       });
       if (!posted.ok) throw new Error("relay result post failed: " + posted.status);
     } catch (e) {
+      setBadge(false);
       await new Promise((r) => setTimeout(r, backoffMs));
       backoffMs = Math.min(5000, Math.round(backoffMs * 1.5));
     } finally {

@@ -93,7 +93,11 @@ PYEOF
   say "token: generated $TOKEN_FILE"
 fi
 cp -f "$TOKEN_FILE" "$EXT_DIR/bridge-token.txt"
-chmod 644 "$EXT_DIR/bridge-token.txt" 2>/dev/null || true
+chmod 600 "$EXT_DIR/bridge-token.txt" 2>/dev/null || true
+USER_TOKEN_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/dsh-agent-bridge"
+mkdir -p "$USER_TOKEN_DIR" 2>/dev/null || true
+cp -f "$TOKEN_FILE" "$USER_TOKEN_DIR/bridge-token.txt" 2>/dev/null || true
+chmod 600 "$USER_TOKEN_DIR/bridge-token.txt" 2>/dev/null || true
 
 stop_existing_relay() {
   # Stop tracked PID first if it points to server.py
@@ -199,7 +203,15 @@ DESKEOF
 fi
 
 if [ "$START" -eq 1 ]; then
-  if ! curl -fsS -m 1 "http://127.0.0.1:$PORT/health" 2>/dev/null | grep -q '"ok": *true'; then
+  healthy=0
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if curl -fsS -m 1 "http://127.0.0.1:$PORT/health" 2>/dev/null | grep -q '"ok": *true'; then
+      healthy=1
+      break
+    fi
+    sleep 0.3
+  done
+  if [ "$healthy" -eq 0 ]; then
     stop_existing_relay
   fi
   "$DEST_ROOT/start-bridge.sh" || die "relay failed to start (see the message above)"

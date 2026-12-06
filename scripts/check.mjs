@@ -1,12 +1,19 @@
 #!/usr/bin/env node
 /**
  * Local & CI verification script for dsh-agent-bridge.
- * Checks Python, JavaScript, JSON, Shell syntax, and ensures every
- * `type: "object"` schema in dsh-agent-bridge/lib/index.js declares
- * an explicit `additionalProperties` boolean (required by DSH 0.2.3+).
+ * 1. Checks Python, JavaScript, JSON, Shell syntax.
+ * 2. Ensures every `type: "object"` schema in dsh-agent-bridge/lib/index.js
+ *    declares an explicit `additionalProperties` boolean (required by DSH 0.2.3+).
+ * 3. Runs live relay integration tests against chrome-cdp/agent-bridge/server.py
+ *    on an ephemeral localhost port (auth, health/extensionConnected, wait clamping,
+ *    command round-trip, and expired orphan command eviction).
  */
-import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -175,6 +182,127 @@ function verifyObjectSchemas(relPath) {
 }
 
 verifyObjectSchemas("dsh-agent-bridge/lib/index.js");
+
+// 6. Live relay integration tests
+function getFreePort() {
+  return new Promise((resolvePort, reject) => {
+    const srv = createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close(() => resolvePort(port));
+    });
+  });
+}
+
+async function runRelayIntegrationTests() {
+  if (!pyCmd) {
+    console.log("SKIP Relay integration tests (python not found)");
+    return;
+  }
+  const port = await getFreePort();
+  const token = randomBytes(36).toString("base64url").slice(0, 48);
+  const tokenPath = join(tmpdir(), `dsh-bridge-test-token-${process.pid}-${Date.now()}.txt`);
+  writeFileSync(tokenPath, token + "\n", { encoding: "utf8", mode: 0o600 });
+
+  const base = `http://127.0.0.1:${port}`;
+  const auth = { Authorization: `Bearer ${token}` };
+  const child = spawn(pyCmd, ["chrome-cdp/agent-bridge/server.py"], {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      DSH_AGENT_BRIDGE_PORT: String(port),
+      DSH_AGENT_BRIDGE_TOKEN_FILE: tokenPath,
+    },
+    stdio: "pipe",
+  });
+
+  try {
+    // Wait for /health
+    let ready = false;
+    for (let i = 0; i < 30; i++) {
+      try {
+        const r = await fetch(`${base}/health`);
+        if (r.ok) {
+          ready = true;
+          break;
+        }
+      } catch {}
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.ok(ready, "relay did not start within 3s");
+
+    // 6a. /health reports extensionConnected: false before first poll
+    const h1 = await (await fetch(`${base}/health`)).json();
+    assert.equal(h1.ok, true);
+    assert.equal(h1.extensionConnected, false);
+
+    // 6b. Unauthorized /poll returns 401
+    const unauth = await fetch(`${base}/poll?wait=0.2`);
+    assert.equal(unauth.status, 401);
+
+    // 6c. /poll and /result clamp invalid/out-of-range wait safely & flip extensionConnected to true
+    const clampedResult = await (await fetch(`${base}/result?id=missing&wait=-5`, { headers: auth })).json();
+    assert.equal(clampedResult.ok, false);
+    const emptyPoll = await (await fetch(`${base}/poll?wait=-10`, { headers: auth })).json();
+    assert.equal(emptyPoll.none, true);
+    const h2 = await (await fetch(`${base}/health`)).json();
+    assert.equal(h2.extensionConnected, true);
+
+    // 6d. Command round-trip: POST /cmd -> GET /poll -> POST /result -> POST /cmd resolves
+    const cmdPromise = fetch(`${base}/cmd`, {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "ping", params: { hello: "world" }, wait: 5 }),
+    }).then((r) => r.json());
+
+    const polled = await (await fetch(`${base}/poll?wait=2`, { headers: auth })).json();
+    assert.equal(polled.action, "ping");
+    assert.equal(polled.params.hello, "world");
+
+    const postRes = await (
+      await fetch(`${base}/result`, {
+        method: "POST",
+        headers: { ...auth, "Content-Type": "application/json" },
+        body: JSON.stringify({ id: polled.id, ok: true, data: { pong: true } }),
+      })
+    ).json();
+    assert.equal(postRes.ok, true);
+
+    const cmdResult = await cmdPromise;
+    assert.equal(cmdResult.ok, true);
+    assert.equal(cmdResult.data.pong, true);
+
+    // 6e. Expired orphan command is discarded by /poll and never executed late
+    const expiredCmd = await (
+      await fetch(`${base}/cmd`, {
+        method: "POST",
+        headers: { ...auth, "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "close", params: { tabId: 999 }, wait: 0.5 }),
+      })
+    ).json();
+    assert.equal(expiredCmd.ok, false);
+
+    const afterExpirePoll = await (await fetch(`${base}/poll?wait=0.2`, { headers: auth })).json();
+    assert.equal(afterExpirePoll.none, true, "expired orphan command must not be delivered to extension");
+
+    const h3 = await (await fetch(`${base}/health`)).json();
+    assert.ok(h3.stats.expired >= 1, "expired stat should increment");
+
+    console.log("OK   Relay integration tests (auth, health, round-trip, orphan-eviction)");
+  } catch (err) {
+    errors.push(`FAIL Relay integration tests:\n${err.stack || err.message || err}`);
+  } finally {
+    child.kill("SIGTERM");
+    try {
+      rmSync(tokenPath, { force: true });
+    } catch {}
+  }
+}
+
+await runRelayIntegrationTests();
 
 if (errors.length) {
   console.error("\n" + errors.join("\n\n"));

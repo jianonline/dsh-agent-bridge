@@ -1,6 +1,8 @@
 # Local authentication secret — generate a fresh one on each install.
 bridge-token.txt
 
-# Dependencies and local backups
+# Dependencies, caches and local backups
 node_modules/
+__pycache__/
+*.pyc
 *.bak-*
