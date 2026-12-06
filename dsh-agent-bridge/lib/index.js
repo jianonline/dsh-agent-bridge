@@ -562,6 +562,7 @@ export function apply(ctx, config) {
           selector: { type: "string" },
           scale: { type: "number" },
         },
+        additionalProperties: false,
       },
       path: {
         type: "string",
@@ -1269,6 +1270,7 @@ export function apply(ctx, config) {
           ref: { type: "integer" },
           selector: { type: "string" },
         },
+        additionalProperties: false,
       },
       to: {
         type: "object",
@@ -1280,6 +1282,7 @@ export function apply(ctx, config) {
           ref: { type: "integer" },
           selector: { type: "string" },
         },
+        additionalProperties: false,
       },
       steps: {
         type: "integer",
