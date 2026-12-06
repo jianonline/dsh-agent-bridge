@@ -7,9 +7,9 @@
 
 ---
 
-## 一键安装
+## 一键安装与升级
 
-三平台脚本都会：生成（或复用）本地 token → 启动 relay → 注册开机/登录自启 → 打印要加载的扩展目录。
+三平台脚本都会：生成（或复用）本地 token → 自动停止旧版 relay 并启动新进程 → 注册开机/登录自启 → 打印要加载的扩展目录。拉取仓库更新后直接重新运行安装脚本即可完成原地升级。
 
 ### Windows 11（10 / Server 同样适用）
 
@@ -33,7 +33,7 @@ powershell -ExecutionPolicy Bypass -File install\install-windows.ps1 -NoStart
 ```
 
 自启写 `~/Library/LaunchAgents/com.dsh.agent-bridge.plist`（launchd，登录时启动）。
-安装到别处：`./install/install-unix.sh --dest ~/Applications/DSH-Agent-Bridge`。
+安装到别处：`./install/install-unix.sh --dest ~/apps/DSH-Agent-Bridge`。
 
 ### Linux
 
@@ -90,7 +90,7 @@ powershell -ExecutionPolicy Bypass -File install\install-windows.ps1 -NoStart
 3. **加载 Chrome 扩展**
 
    `chrome://extensions` → 打开「开发者模式」→「加载已解压的扩展程序」→ 选
-   `chrome-cdp/agent-bridge/extension`。
+   `chrome-cdp/agent-bridge/extension`。升级扩展代码后点击卡片右下角刷新按钮（↻）重载即可。
 
    根目录的 `manifest.json` 只是兼容别名（指向同一个 worker），**不要**把它和嵌套目录同时加载。
 
@@ -120,7 +120,7 @@ relay 与 DSH 插件都会按下列顺序找第一个可读的 `bridge-token.txt
 - `/cmd`、`/poll`、`/result` 全部要求 `Authorization: Bearer <token>`（常量时间比较）。
 - `/poll`、`/result` 若带 `Origin`，必须是 `chrome-extension://[a-p]{32}`；Chromium 在 host-permission 请求里可能省略 `Origin`，服务端允许缺省。
 - `/cmd` 拒绝任何浏览器 `Origin` 头——网页无法直接驱动 bridge。
-- CORS 仅对扩展 Origin 回显，不再是 `*`。请求体上限 1 MB。
+- CORS 仅对扩展 Origin 回显，不再是 `*`。请求体上限 32 MB（满足全页高 DPI 截图回传）。
 - 扩展用 `chrome.debugger`（等价 CDP）操作真实标签页；`cookies` 只回域名/名称/长度，**不返回 cookie 值**；快照省略密码框的值。
 
 ---
@@ -137,14 +137,14 @@ relay 与 DSH 插件都会按下列顺序找第一个可读的 `bridge-token.txt
 | 批量 | `browser_batch`（一次调用顺序执行多步，失败即停并回报已完成的步数） |
 | 维护 | `browser_ping` `browser_detach` |
 
-`browser_close` 需要 `confirm: true`；`browser_snapshot` 的 `text: true` 会附标题、标签与表头上下文；`browser_click`/`browser_type` 支持 `ref`（来自 snapshot）或 `selector`，并可用 `frameId`/`frameUrl`/`frameIndex` 定位 iframe。
+`browser_close` 需要 `confirm: true`；`browser_snapshot` 的 `text: true` 会附标题、标签与表头上下文；支持 DOM 操作与定位的工具（`snapshot`、`click`、`type`、`select_option`、`check`、`hover`、`context_click`、`upload`、`drag`、`eval`、`batch`）均支持 `ref`（来自 snapshot）或 `selector`，并可通过 `frameId`/`frameUrl`/`frameIndex` 深入操作跨域 iframe。
 
 ---
 
 ## 卸载
 
 1. `chrome://extensions` 移除 DSH Agent Bridge。
-2. 停 relay：Windows `taskkill /IM pythonw.exe`（确认只杀 relay）或结束 9231 监听进程；macOS/Linux `launchctl unload`/`systemctl --user disable --now dsh-agent-bridge` 后 kill 进程。
+2. 停 relay：Windows 结束监听 `127.0.0.1:9231` 的 `pythonw.exe` 进程；macOS `launchctl bootout gui/$(id -u)/com.dsh.agent-bridge`；Linux `systemctl --user disable --now dsh-agent-bridge`。
 3. 删除自启项与安装目录。
 4. 从 DSH profile 移除 `dsh-agent-bridge` bundle。
 

@@ -10,8 +10,8 @@ Layout
   chrome-cdp/agent-bridge/ ..... relay server.py, token, unpacked extension
     extension/ ................. canonical extension folder for chrome://extensions
   dsh-agent-bridge/ ............ DSH bundle: package.json, patch, 26 browser_* tools
-  install/install-windows.ps1 .. one-click installer (Windows 10/11/Server)
-  install/install-unix.sh ...... one-click installer (macOS + Linux)
+  install/install-windows.ps1 .. one-click installer/upgrader (Windows 10/11/Server)
+  install/install-unix.sh ...... one-click installer/upgrader (macOS + Linux)
   start-agent-bridge.cmd ....... Windows relay launcher (idempotent)
   start-bridge.sh .............. macOS/Linux relay launcher (idempotent)
   INSTALL.md ................... full install, token, autostart and security notes
@@ -21,18 +21,20 @@ Quick start
   Windows : powershell -ExecutionPolicy Bypass -File install\install-windows.ps1
   macOS   : ./install/install-unix.sh
   Linux   : ./install/install-unix.sh
-  Then load the unpacked extension from chrome-cdp/agent-bridge/extension and
-  install the dsh-agent-bridge bundle into your DSH profile.
+  Then load (or reload) the unpacked extension from chrome-cdp/agent-bridge/extension
+  and install the dsh-agent-bridge bundle into your DSH profile.
 
 Notes
 -----
+- Re-running the installer automatically stops any stale relay on 127.0.0.1:9231
+  and restarts it with the updated code while preserving bridge-token.txt.
 - Load the nested extension folder, not the package root; do not load both.
 - The auth token is generated per machine and never enters this repository
   (see .gitignore). Keep bridge-token.txt out of commits and chat.
 - The relay binds only 127.0.0.1:9231. All command routes require the bearer
   token; /poll and /result accept a chrome-extension:// Origin or none at all
   (Chromium may omit Origin on host-permission requests); /cmd rejects any
-  browser Origin header.
+  browser Origin header. Max request body size is 32 MB.
 - The peer dependencies @deepseek-ai/dsh-tools and @deepseek-ai/schemastery are
   supplied by the DSH host and are intentionally not vendored. The bundle
   therefore cannot be imported by a plain Node process; load it with DSH, or use

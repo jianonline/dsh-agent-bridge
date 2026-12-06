@@ -4,14 +4,20 @@ setlocal
 cd /d "%~dp0"
 
 set "PY="
-for %%P in (
-  "%LOCALAPPDATA%\Programs\Python\Python312\pythonw.exe"
-  "%LOCALAPPDATA%\Programs\Python\Python311\pythonw.exe"
-  "%LOCALAPPDATA%\Programs\Python\Python310\pythonw.exe"
-) do if not defined PY if exist "%%~P" set "PY=%%~P"
-if not defined PY for %%C in (pythonw.exe) do set "PY=%%~$PATH:C"
+for %%V in (314 313 312 311 310 39 38) do (
+  if not defined PY if exist "%LOCALAPPDATA%\Programs\Python\Python%%V\pythonw.exe" set "PY=%LOCALAPPDATA%\Programs\Python\Python%%V\pythonw.exe"
+  if not defined PY if exist "%ProgramFiles%\Python%%V\pythonw.exe" set "PY=%ProgramFiles%\Python%%V\pythonw.exe"
+)
 if not defined PY (
-  echo Python 3 was not found. Install Python 3.8+ and retry.
+  for %%C in (pythonw.exe) do (
+    if not defined PY if not "%%~$PATH:C"=="" (
+      echo "%%~$PATH:C" | findstr /i /c:"\Microsoft\WindowsApps\" >nul 2>&1
+      if errorlevel 1 set "PY=%%~$PATH:C"
+    )
+  )
+)
+if not defined PY (
+  echo Python 3.8+ was not found. Install Python 3.8+ and retry.
   exit /b 1
 )
 
