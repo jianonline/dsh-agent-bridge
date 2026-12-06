@@ -1,311 +1,254 @@
-#!/usr/bin/env python3
-"""DSH Agent Bridge — local HTTP-to-WebSocket bridge for Chrome CDP extension."""
+#!/usr/bin/env python
+"""Local command bridge for the DSH Agent Bridge Chrome extension.
 
-import asyncio
-import base64
-import concurrent.futures
+The extension long-polls GET /poll, executes the command inside your real Chrome
+(via chrome.debugger == CDP privileges), and posts the result to POST /result.
+The agent posts to POST /cmd and blocks until the result comes back.
+"""
+import hmac
 import json
 import os
-import secrets
+import queue
+import re
 import sys
 import threading
 import time
 import uuid
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse, parse_qs
 
-try:
-    import websockets
-except ImportError:
-    print("[dsh-agent-bridge] Missing 'websockets' package. Run: pip install websockets", file=sys.stderr)
-    sys.exit(1)
-
-HOST = os.environ.get("BRIDGE_HOST", "127.0.0.1")
-HTTP_PORT = int(os.environ.get("BRIDGE_HTTP_PORT", "18898"))
-WS_PORT = int(os.environ.get("BRIDGE_WS_PORT", "18899"))
-MAX_WS_MESSAGE_SIZE = 32 * 1024 * 1024    # 32 MB
-MAX_UPLOAD_FILE_BYTES = 16 * 1024 * 1024  # 16 MB
-
-TOKEN_DIR = os.path.join(os.path.expanduser("~"), ".dsh-agent-bridge")
-TOKEN_FILE = os.path.join(TOKEN_DIR, "token")
+PORT = 9231
+VERSION = "0.4.0"
+MAX_BODY_BYTES = 32 * 1024 * 1024  # 32 MB for base64 screenshots/uploads
+_HERE = Path(__file__).resolve().parent
 
 
-def load_or_create_token() -> str:
-    env_tok = os.environ.get("BRIDGE_TOKEN", "").strip()
-    if env_tok:
-        return env_tok
-    os.makedirs(TOKEN_DIR, exist_ok=True)
-    if os.path.isfile(TOKEN_FILE):
-        with open(TOKEN_FILE, "r", encoding="utf-8") as f:
-            tok = f.read().strip()
-            if tok:
-                return tok
-    tok = secrets.token_hex(24)
-    fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(tok + "\n")
-    return tok
-
-
-BRIDGE_TOKEN = load_or_create_token()
-
-STATE_LOCK = threading.Lock()
-STATE = {
-    "ws": None,
-    "loop": None,
-    "pending": {},
-    "connected_at": 0.0,
-}
-
-
-def check_auth(headers, query_token: str = "") -> bool:
-    auth_header = headers.get("Authorization", "")
-    if auth_header.startswith("Bearer "):
-        token = auth_header[7:].strip()
-        if secrets.compare_digest(token, BRIDGE_TOKEN):
-            return True
-    x_tok = headers.get("X-Bridge-Token", "").strip()
-    if x_tok and secrets.compare_digest(x_tok, BRIDGE_TOKEN):
-        return True
-    if query_token and secrets.compare_digest(query_token, BRIDGE_TOKEN):
-        return True
-    return False
-
-
-def send_command(action: str, params: dict, timeout: float = 30.0) -> dict:
-    with STATE_LOCK:
-        ws = STATE["ws"]
-        loop = STATE["loop"]
-        if ws is None or loop is None:
-            raise RuntimeError("Chrome extension is not connected")
-        req_id = uuid.uuid4().hex
-        fut = concurrent.futures.Future()
-        STATE["pending"][req_id] = fut
-
-    payload = json.dumps({"id": req_id, "action": action, "params": params})
-
-    async def _send():
-        await ws.send(payload)
-
+def _deployment_name():
+    """Label for /health diagnostics: env var, else deployment.txt, else source."""
+    env = os.environ.get("DSH_AGENT_BRIDGE_DEPLOYMENT", "").strip()
+    if env:
+        return env
     try:
-        send_fut = asyncio.run_coroutine_threadsafe(_send(), loop)
-        send_fut.result(timeout=5.0)
-        return fut.result(timeout=timeout)
-    except Exception as e:
-        with STATE_LOCK:
-            STATE["pending"].pop(req_id, None)
-        raise RuntimeError(f"Bridge command '{action}' failed: {e}") from e
+        label = (_HERE / "deployment.txt").read_text(encoding="utf-8").strip()
+        return label or "source"
+    except OSError:
+        return "source"
 
 
-async def ws_handler(websocket):
-    req_path = websocket.request.path if hasattr(websocket, "request") else getattr(websocket, "path", "")
-    parsed = urlparse(req_path)
-    query_token = parse_qs(parsed.query).get("token", [""])[0]
+DEPLOYMENT = _deployment_name()
 
-    authed = bool(query_token and secrets.compare_digest(query_token, BRIDGE_TOKEN))
-    if not authed:
+
+def _token_candidates():
+    """Token search order; keeps one deployment layout working on all platforms."""
+    out = []
+    env = os.environ.get("DSH_AGENT_BRIDGE_TOKEN_FILE", "").strip()
+    if env:
+        out.append(Path(env))
+    out.append(_HERE / "bridge-token.txt")
+    # full deployment: relay lives in chrome-cdp/agent-bridge/, token also at package root
+    out.append(_HERE.parent.parent / "bridge-token.txt")
+    config_home = os.environ.get("XDG_CONFIG_HOME") or (
+        str(Path.home() / ".config") if Path.home() else ""
+    )
+    if config_home:
+        out.append(Path(config_home) / "dsh-agent-bridge" / "bridge-token.txt")
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app:
+        out.append(Path(local_app) / "dsh-agent-bridge" / "bridge-token.txt")
+    return out
+
+
+def _load_token():
+    tried = []
+    for path in _token_candidates():
         try:
-            first_raw = await asyncio.wait_for(websocket.recv(), timeout=5.0)
-            first_msg = json.loads(first_raw)
-            tok = str(first_msg.get("token", ""))
-            if first_msg.get("type") == "auth" and secrets.compare_digest(tok, BRIDGE_TOKEN):
-                authed = True
-                await websocket.send(json.dumps({"type": "auth_ok"}))
-        except Exception:
-            pass
-
-    if not authed:
-        await websocket.close(code=4001, reason="Unauthorized")
-        return
-
-    with STATE_LOCK:
-        old_ws = STATE["ws"]
-        STATE["ws"] = websocket
-        STATE["connected_at"] = time.time()
-
-    if old_ws is not None and old_ws is not websocket:
-        try:
-            await old_ws.close(code=4000, reason="Replaced by new connection")
-        except Exception:
-            pass
-
-    print(f"[dsh-agent-bridge] Chrome extension connected ({websocket.remote_address})", flush=True)
-    try:
-        async for raw in websocket:
-            try:
-                msg = json.loads(raw)
-            except Exception:
-                continue
-
-            if msg.get("type") == "ping":
-                await websocket.send(json.dumps({"type": "pong", "ts": time.time()}))
-                continue
-
-            req_id = msg.get("id")
-            if req_id:
-                with STATE_LOCK:
-                    fut = STATE["pending"].pop(req_id, None)
-                if fut and not fut.done():
-                    fut.set_result(msg)
-    except websockets.exceptions.ConnectionClosed:
-        pass
-    finally:
-        stale_futures = []
-        with STATE_LOCK:
-            if STATE["ws"] is websocket:
-                STATE["ws"] = None
-                stale_futures = list(STATE["pending"].values())
-                STATE["pending"].clear()
-        for fut in stale_futures:
-            if not fut.done():
-                fut.set_exception(ConnectionError("Extension WebSocket disconnected"))
-        print("[dsh-agent-bridge] Chrome extension disconnected", flush=True)
+            value = path.read_text(encoding="utf-8").strip()
+        except OSError:
+            tried.append(str(path))
+            continue
+        if len(value) < 40:
+            raise RuntimeError(f"bridge token file is too short: {path}")
+        return value
+    raise RuntimeError("missing local bridge token file; looked in: " + ", ".join(tried))
 
 
-class BridgeHTTPHandler(BaseHTTPRequestHandler):
+TOKEN = _load_token()
+_EXTENSION_ORIGIN = re.compile(r"^chrome-extension://[a-p]{32}$")
+_pending = queue.Queue()
+_results = {}
+_cond = threading.Condition()
+_stats_lock = threading.Lock()
+_stats = {"polls": 0, "cmds": 0, "last_poll": 0}
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def log_message(self, fmt, *args):
         pass
 
-    def _send_json(self, code: int, obj: dict):
-        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
+    def _json(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            origin = self.headers.get("Origin")
+            if origin and _EXTENSION_ORIGIN.fullmatch(origin):
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            # The long-poll client (extension worker) often drops idle sockets;
+            # a write to that dead socket is expected and not an error.
+            self.close_connection = True
+
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n < 0:
+            raise ValueError("invalid request body length")
+        if n > MAX_BODY_BYTES:
+            raise ValueError(f"request body too large ({n} > {MAX_BODY_BYTES})")
+        raw = self.rfile.read(n) if n else b"{}"
+        return json.loads(raw or b"{}")
+
+    def _authorized(self, path):
+        header = self.headers.get("Authorization", "")
+        supplied = header[7:].strip() if header.startswith("Bearer ") else ""
+        if not hmac.compare_digest(supplied, TOKEN):
+            self._json({"ok": False, "error": "unauthorized"}, 401)
+            return False
+        origin = self.headers.get("Origin")
+        if path == "/cmd":
+            if origin:
+                self._json({"ok": False, "error": "origin not allowed"}, 403)
+                return False
+        elif path in ("/poll", "/result"):
+            # Chromium extension requests with host_permissions may omit Origin
+            # on GET. The bearer token is mandatory; reject any Origin if present
+            # unless it is this extension-origin shape.
+            if origin and not _EXTENSION_ORIGIN.fullmatch(origin):
+                self._json({"ok": False, "error": "origin not allowed"}, 403)
+                return False
+        return True
+
+    def do_OPTIONS(self):
+        u = urlparse(self.path)
+        origin = self.headers.get("Origin", "")
+        if u.path not in ("/poll", "/result") or not _EXTENSION_ORIGIN.fullmatch(origin):
+            return self._json({"ok": False, "error": "origin not allowed"}, 403)
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", origin)
+        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+        self.send_header("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
+        self.send_header("Access-Control-Max-Age", "600")
+        self.send_header("Vary", "Origin")
+        self.send_header("Content-Length", "0")
         self.end_headers()
-        self.wfile.write(data)
 
     def do_GET(self):
-        parsed = urlparse(self.path)
-        query_token = parse_qs(parsed.query).get("token", [""])[0]
-        if parsed.path == "/health":
-            with STATE_LOCK:
-                connected = STATE["ws"] is not None
-                connected_at = STATE["connected_at"]
-            self._send_json(
-                200,
-                {
-                    "ok": True,
-                    "connected": connected,
-                    "connectedAt": connected_at,
-                    "wsPort": WS_PORT,
-                },
-            )
-            return
-
-        if not check_auth(self.headers, query_token):
-            self._send_json(401, {"ok": False, "error": "Unauthorized"})
-            return
-
-        if parsed.path == "/status":
-            with STATE_LOCK:
-                connected = STATE["ws"] is not None
-                pending_count = len(STATE["pending"])
-            self._send_json(200, {"ok": True, "connected": connected, "pending": pending_count})
-            return
-
-        self._send_json(404, {"ok": False, "error": "Not found"})
+        u = urlparse(self.path)
+        q = parse_qs(u.query)
+        if u.path == "/health":
+            origin = self.headers.get("Origin")
+            if origin and not _EXTENSION_ORIGIN.fullmatch(origin):
+                return self._json({"ok": False, "error": "origin not allowed"}, 403)
+            with _stats_lock:
+                stats_snap = dict(_stats)
+            return self._json({"ok": True, "version": VERSION, "deployment": DEPLOYMENT, "serverDir": str(Path(__file__).resolve().parent), "ts": time.time(), "stats": stats_snap})
+        if u.path == "/poll":
+            if not self._authorized(u.path):
+                return
+            with _stats_lock:
+                _stats["polls"] += 1
+                _stats["last_poll"] = time.time()
+            wait = float((q.get("wait") or ["20"])[0])
+            try:
+                cmd = _pending.get(timeout=wait)
+            except queue.Empty:
+                return self._json({"none": True})
+            with _stats_lock:
+                _stats["cmds"] += 1
+            return self._json(cmd)
+        if u.path == "/result":
+            if not self._authorized(u.path):
+                return
+            cid = (q.get("id") or [""])[0]
+            wait = float((q.get("wait") or ["30"])[0])
+            with _cond:
+                deadline = time.time() + wait
+                while cid not in _results and time.time() < deadline:
+                    _cond.wait(0.2)
+                res = _results.pop(cid, None)
+            return self._json(res or {"ok": False, "error": "timeout waiting for extension"})
+        return self._json({"ok": False, "error": "not found"}, 404)
 
     def do_POST(self):
-        parsed = urlparse(self.path)
-        query_token = parse_qs(parsed.query).get("token", [""])[0]
-        if not check_auth(self.headers, query_token):
-            self._send_json(401, {"ok": False, "error": "Unauthorized"})
+        u = urlparse(self.path)
+        if u.path not in ("/cmd", "/result"):
+            return self._json({"ok": False, "error": "not found"}, 404)
+        if not self._authorized(u.path):
             return
-
-        content_len = int(self.headers.get("Content-Length", "0"))
-        raw_body = self.rfile.read(content_len) if content_len > 0 else b"{}"
         try:
-            body = json.loads(raw_body.decode("utf-8"))
-        except Exception as e:
-            self._send_json(400, {"ok": False, "error": f"Invalid JSON: {e}"})
-            return
-
-        if parsed.path == "/upload":
-            file_path = body.get("filePath", "")
-            if not file_path or not isinstance(file_path, str):
-                self._send_json(400, {"ok": False, "error": "Missing filePath"})
-                return
-            abs_path = os.path.abspath(os.path.expanduser(file_path))
-            if not os.path.isfile(abs_path):
-                self._send_json(404, {"ok": False, "error": f"File not found: {abs_path}"})
-                return
-            file_size = os.path.getsize(abs_path)
-            if file_size > MAX_UPLOAD_FILE_BYTES:
-                self._send_json(
-                    413,
-                    {
-                        "ok": False,
-                        "error": f"File too large ({file_size} bytes > {MAX_UPLOAD_FILE_BYTES} bytes limit)",
-                    },
-                )
-                return
-            try:
-                with open(abs_path, "rb") as f:
-                    b64 = base64.b64encode(f.read()).decode("ascii")
-                self._send_json(
-                    200,
-                    {
-                        "ok": True,
-                        "fileName": os.path.basename(abs_path),
-                        "size": file_size,
-                        "base64": b64,
-                    },
-                )
-            except Exception as e:
-                self._send_json(500, {"ok": False, "error": str(e)})
-            return
-
-        if parsed.path == "/command":
-            action = body.get("action")
-            params = body.get("params") or {}
-            timeout = float(body.get("timeout", 30.0))
-            if not action:
-                self._send_json(400, {"ok": False, "error": "Missing action"})
-                return
-            try:
-                res = send_command(action, params, timeout=timeout)
-                self._send_json(200, res)
-            except Exception as e:
-                self._send_json(502, {"ok": False, "error": str(e)})
-            return
-
-        self._send_json(404, {"ok": False, "error": "Not found"})
+            payload = self._body()
+        except (ValueError, json.JSONDecodeError) as exc:
+            return self._json({"ok": False, "error": f"invalid request body: {exc}"}, 400)
+        if u.path == "/cmd":
+            cid = payload.get("id") or uuid.uuid4().hex
+            cmd = {"id": cid,
+                   "action": payload.get("action"),
+                   "params": payload.get("params") or {}}
+            _pending.put(cmd)
+            wait = float(payload.get("wait", 90))
+            with _cond:
+                deadline = time.time() + wait
+                while cid not in _results and time.time() < deadline:
+                    _cond.wait(0.2)
+                res = _results.pop(cid, None)
+            if res is None:
+                return self._json({"ok": False,
+                                   "error": "no response from extension (loaded? enabled? bridge reachable?)"})
+            return self._json(res)
+        if u.path == "/result":
+            cid = payload.get("id")
+            if not cid:
+                return self._json({"ok": False, "error": "missing result id"}, 400)
+            with _cond:
+                # Evict stale unconsumed results older than 300s to prevent memory leak
+                now = time.time()
+                stale_ids = [k for k, v in _results.items() if now - v.get("_ts", now) > 300]
+                for k in stale_ids:
+                    _results.pop(k, None)
+                payload["_ts"] = now
+                _results[cid] = payload
+                _cond.notify_all()
+            return self._json({"ok": True})
+        return self._json({"ok": False, "error": "not found"}, 404)
 
 
-async def run_ws_server():
-    with STATE_LOCK:
-        STATE["loop"] = asyncio.get_running_loop()
-    async with websockets.serve(
-        ws_handler,
-        HOST,
-        WS_PORT,
-        max_size=MAX_WS_MESSAGE_SIZE,
-        ping_interval=20,
-        ping_timeout=20,
-    ):
-        print(f"[dsh-agent-bridge] WebSocket server listening on ws://{HOST}:{WS_PORT}", flush=True)
-        await asyncio.Future()
+class BridgeServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
 
-
-def start_ws_thread():
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    loop.run_until_complete(run_ws_server())
-
-
-def main():
-    ws_thread = threading.Thread(target=start_ws_thread, daemon=True)
-    ws_thread.start()
-
-    httpd = ThreadingHTTPServer((HOST, HTTP_PORT), BridgeHTTPHandler)
-    print(f"[dsh-agent-bridge] HTTP bridge listening on http://{HOST}:{HTTP_PORT}", flush=True)
-    print(f"[dsh-agent-bridge] Token file: {TOKEN_FILE}", flush=True)
-    try:
-        httpd.serve_forever()
-    except KeyboardInterrupt:
-        print("\n[dsh-agent-bridge] Shutting down...", flush=True)
-        httpd.shutdown()
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return  # idle long-poll sockets closing is normal
+        super().handle_error(request, client_address)
 
 
 if __name__ == "__main__":
-    main()
+    srv = BridgeServer(("127.0.0.1", PORT), Handler)
+    print(f"agent bridge listening on http://127.0.0.1:{PORT}", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass

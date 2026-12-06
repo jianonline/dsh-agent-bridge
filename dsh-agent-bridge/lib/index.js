@@ -1,5 +1,5 @@
 /**
- * dsh-agent-bridge 鈥?model-facing tools over the local DSH Agent Bridge.
+ * dsh-agent-bridge — model-facing tools over the local DSH Agent Bridge.
  *
  * The bridge is a Chrome extension (chrome.debugger == CDP on the user's own
  * tabs) plus a loopback relay on 127.0.0.1:9231. This plugin only owns the
@@ -33,9 +33,6 @@ const DEFAULT_TEXT_MAX = 20000;
 /** Default budget for `browser_wait_for`. */
 const DEFAULT_WAIT_MS = 15000;
 
-/** Poll interval while waiting for a page condition. */
-const WAIT_POLL_MS = 300;
-
 /**
  * Shared machine-local token; never printed in tool results.
  *
@@ -45,7 +42,7 @@ const WAIT_POLL_MS = 300;
  *   2. <package>/bridge-token.txt              (flat deployment)
  *   3. <package>/chrome-cdp/agent-bridge/bridge-token.txt  (full deployment)
  *   4. $XDG_CONFIG_HOME|~/.config/dsh-agent-bridge/bridge-token.txt
- *   5. %LOCALAPPDATA%\\dsh-agent-bridge\\bridge-token.txt      (Windows)
+ *   5. %LOCALAPPDATA%\dsh-agent-bridge\bridge-token.txt      (Windows)
  */
 const PKG_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -130,17 +127,8 @@ function resolveKey(name) {
   return { key: name, code: name, vk: undefined };
 }
 
-/** Sleep helper for polling. */
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
 /**
  * POST one action to the relay and unwrap its answer.
- *
- * @param endpoint - relay base URL, e.g. `http://127.0.0.1:9231`.
- * @param action - one of the extension's actions (`tabs`, `text`, `click`, ...).
- * @param params - action parameters.
- * @param timeoutMs - how long the agent waits for the extension to answer.
- * @returns the action's data payload.
  */
 async function callBridge(endpoint, action, params, timeoutMs) {
   const ctrl = new AbortController();
@@ -171,8 +159,7 @@ async function callBridge(endpoint, action, params, timeoutMs) {
     const text = String((err && err.message) || err);
     if (/ECONNREFUSED|fetch failed/i.test(text)) {
       throw new Error(
-        `browser bridge: cannot reach ${endpoint}. Start the relay first: ` +
-          `python D:\\codex\\chrome-cdp\\agent-bridge\\server.py`,
+        `browser bridge: cannot reach ${endpoint}. Start the relay first (start-bridge.sh / start-agent-bridge.cmd).`,
       );
     }
     throw err;
@@ -182,11 +169,7 @@ async function callBridge(endpoint, action, params, timeoutMs) {
 }
 
 /**
- * Build the tab selector shared by every tab-scoped tool. Absent selectors mean
- * "the active tab", which is what the extension falls back to.
- *
- * @param args - model-supplied tool arguments.
- * @returns the selector fields, omitting absent ones.
+ * Build the tab selector shared by every tab-scoped tool.
  */
 function tabSelector(args) {
   const out = {};
@@ -209,8 +192,7 @@ const TAB_PARAMS = {
 };
 
 /**
- * Optional frame targeting. Absent means the tab's main frame; the extra fields
- * reach cross-origin iframes, which same-origin DOM access cannot touch.
+ * Optional frame targeting.
  */
 const FRAME_PARAMS = {
   frameId: {
@@ -238,10 +220,6 @@ function frameSelector(args) {
 
 /**
  * Clip a long string without splitting a surrogate pair.
- *
- * @param value - the page text.
- * @param max - character budget.
- * @returns the clipped text plus whether anything was dropped.
  */
 function clip(value, max) {
   const text = String(value ?? "");
@@ -254,10 +232,6 @@ function clip(value, max) {
 
 /**
  * Register every browser tool on `ctx.tools`.
- *
- * @param ctx - registrant context carrying the tool registry.
- * @param config - resolved deployment configuration.
- * @returns when the plugin is ready.
  */
 export function apply(ctx, config) {
   const endpoint = config.endpoint;
@@ -278,7 +252,7 @@ export function apply(ctx, config) {
             ? value.tabs
                 .map(
                   (t) =>
-                    `${t.index}. [${t.id}] ${t.active ? "*" : " "} ${t.title || "(no title)"} 鈥?${t.url}`,
+                    `${t.index}. [${t.id}] ${t.active ? "*" : " "} ${t.title || "(no title)"} — ${t.url}`,
                 )
                 .join("\n")
             : "No tabs are reachable in Chrome.",
@@ -296,7 +270,7 @@ export function apply(ctx, config) {
     name: "browser_text",
     description:
       "Read the visible text of a Chrome tab (document.body.innerText). This is the cheapest way to " +
-      "read a page the user already has open 鈥?including pages behind their login.",
+      "read a page the user already has open — including pages behind their login.",
     parameters: {
       ...TAB_PARAMS,
       maxChars: {
@@ -310,7 +284,7 @@ export function apply(ctx, config) {
         {
           type: "text",
           text:
-            `Tab ${value.tabId} 鈥?${value.chars} characters` +
+            `Tab ${value.tabId} — ${value.chars} characters` +
             (value.truncated ? ` (showing the first ${value.text.length})` : "") +
             `:\n\n${value.text}`,
         },
@@ -324,7 +298,7 @@ export function apply(ctx, config) {
     },
     presentCall: (args) => ({
       card: "generic",
-      title: `Read page text${args.match ? ` 路 ${args.match}` : ""}`,
+      title: `Read page text${args.match ? ` · ${args.match}` : ""}`,
       kind: "other",
     }),
   });
@@ -332,11 +306,11 @@ export function apply(ctx, config) {
   const snapshotTool = defineTool({
     name: "browser_snapshot",
     description:
-      "Take a semantic snapshot of a Chrome tab: every visible interactive element 鈥?links, buttons, inputs, " +
-      "selects and custom role=... widgets 鈥?numbered with a [ref]. Call this before acting on a page you have " +
+      "Take a semantic snapshot of a Chrome tab: every visible interactive element — links, buttons, inputs, " +
+      "selects and custom role=... widgets — numbered with a [ref]. Call this before acting on a page you have " +
       "not looked at, then pass that number to browser_click or browser_type as ref. A ref tracks the element " +
       "itself, not a CSS path, so it survives re-renders and re-ordering and goes stale only when the page " +
-      "navigates 鈥?take a new snapshot then. Prefer ref over guessing a CSS selector.",
+      "navigates — take a new snapshot then. Prefer ref over guessing a CSS selector.",
     parameters: {
       ...TAB_PARAMS,
       text: {
@@ -353,7 +327,7 @@ export function apply(ctx, config) {
         type: "string",
         description:
           "Only list elements whose name, href, selector or kind contains this text (case-insensitive). " +
-          "Useful on long pages when you already know what you are looking for, e.g. \"鐧诲綍\".",
+          "Useful on long pages when you already know what you are looking for, e.g. \"登录\".",
       },
       diff: {
         type: "boolean",
@@ -370,7 +344,7 @@ export function apply(ctx, config) {
           const bits = [`[${n.ref}] ${n.kind}`];
           if (n.name) bits.push(JSON.stringify(n.name));
           if (n.value) bits.push(`value=${JSON.stringify(n.value)}`);
-          if (n.href) bits.push(`鈫?${n.href}`);
+          if (n.href) bits.push(`→ ${n.href}`);
           if (n.checked) bits.push("checked");
           if (n.readonly) bits.push("readonly");
           if (n.disabled) bits.push("disabled");
@@ -386,19 +360,19 @@ export function apply(ctx, config) {
           value.removed && value.removed.length ? `${value.removed.length} removed` : null,
         ]
           .filter(Boolean)
-          .join(" 路 ");
+          .join(" · ");
         const notes = [];
-        if (value.iframes) notes.push(`${value.iframes} iframe(s) not listed (cross-frame is unsupported)`);
-        if (!value.refs) notes.push("refs are not addressable here 鈥?fall back to selector");
+        if (value.iframes) notes.push(`${value.iframes} iframe(s) not listed (use browser_frames)`);
+        if (!value.refs) notes.push("refs are not addressable here — fall back to selector");
         const tail = value.nodes.length
           ? "Act with browser_click / browser_type using ref: <number>."
-          : "Nothing matched 鈥?try browser_text or widen the filter.";
+          : "Nothing matched — try browser_text or widen the filter.";
         const contextLines = (value.context || []).map((item) => `${item.kind}: ${item.text}`);
         const text = [
-          `Tab ${value.tabId} 鈥?${value.title || "(no title)"}`,
+          `Tab ${value.tabId} — ${value.title || "(no title)"}`,
           value.url,
           summary,
-          ...(notes.length ? [notes.join(" 路 ")] : []),
+          ...(notes.length ? [notes.join(" · ")] : []),
           "",
           ...lines,
           ...(contextLines.length ? ["", "Page context:", ...contextLines] : []),
@@ -446,7 +420,7 @@ export function apply(ctx, config) {
     },
     presentCall: (args) => ({
       card: "generic",
-      title: `Snapshot${args.filter ? ` 路 ${args.filter}` : ""}`,
+      title: `Snapshot${args.filter ? ` · ${args.filter}` : ""}`,
       kind: "other",
     }),
   });
@@ -454,12 +428,13 @@ export function apply(ctx, config) {
   const clickTool = defineTool({
     name: "browser_click",
     description:
-      "Click an element in a Chrome tab 鈥?by `ref` from browser_snapshot (preferred) or by CSS `selector`. " +
+      "Click an element in a Chrome tab — by `ref` from browser_snapshot (preferred) or by CSS `selector`. " +
       "The element is scrolled into view and the click is a real mouse press at its center, so framework " +
       "handlers and links behave normally. Refs survive re-renders; if the page navigates the ref goes stale " +
       "and you should take a new snapshot.",
     parameters: {
       ...TAB_PARAMS,
+      ...FRAME_PARAMS,
       ref: {
         type: "integer",
         description: "Element ref from browser_snapshot. Preferred over selector.",
@@ -479,7 +454,7 @@ export function apply(ctx, config) {
       ],
     },
     execute: async (args) => {
-      const params = { ...tabSelector(args) };
+      const params = { ...tabSelector(args), ...frameSelector(args) };
       if (args.ref !== undefined) params.ref = args.ref;
       if (args.selector !== undefined) params.selector = args.selector;
       if (params.ref === undefined && !params.selector) {
@@ -503,6 +478,7 @@ export function apply(ctx, config) {
       "focus. Uses a real insertText, so IME-free typing lands exactly as typed.",
     parameters: {
       ...TAB_PARAMS,
+      ...FRAME_PARAMS,
       text: {
         type: "string",
         required: true,
@@ -524,7 +500,7 @@ export function apply(ctx, config) {
       ],
     },
     execute: async (args) => {
-      const params = { ...tabSelector(args), text: args.text };
+      const params = { ...tabSelector(args), ...frameSelector(args), text: args.text };
       if (args.ref !== undefined) params.ref = args.ref;
       if (args.selector !== undefined) params.selector = args.selector;
       const data = await callBridge(endpoint, "type", params, timeoutMs);
@@ -577,8 +553,8 @@ export function apply(ctx, config) {
           text:
             `Screenshot saved: ${value.path} (${value.bytes} bytes); ` +
             (value.clip
-              ? `clip ${Math.round(value.clip.width)}脳${Math.round(value.clip.height)} CSS px`
-              : `viewport ${value.viewportWidth}脳${value.viewportHeight} CSS px`) +
+              ? `clip ${Math.round(value.clip.width)}×${Math.round(value.clip.height)} CSS px`
+              : `viewport ${value.viewportWidth}×${value.viewportHeight} CSS px`) +
             ` at device scale ${value.deviceScaleFactor}.`,
         },
       ],
@@ -647,7 +623,7 @@ export function apply(ctx, config) {
       render: (_args, value) => [
         {
           type: "text",
-          text: `Tab ${value.tabId} 鈫?${JSON.stringify(value.value, null, 2)}`,
+          text: `Tab ${value.tabId} → ${JSON.stringify(value.value, null, 2)}`,
         },
       ],
     },
@@ -661,7 +637,7 @@ export function apply(ctx, config) {
   const keyTool = defineTool({
     name: "browser_key",
     description:
-      "Press a key in a Chrome tab 鈥?Enter to submit a form or search box, Tab to move focus, Escape to " +
+      "Press a key in a Chrome tab — Enter to submit a form or search box, Tab to move focus, Escape to " +
       "close a dialog, arrow keys to move a selection. Use browser_type first to fill the field, then this " +
       "to confirm. Named keys: Enter, Tab, Escape, Backspace, Delete, ArrowUp/Down/Left/Right, Home, End, " +
       "PageUp, PageDown, Space.",
@@ -772,8 +748,6 @@ export function apply(ctx, config) {
       if (args.text !== undefined) params.text = args.text;
       if (args.url !== undefined) params.url = args.url;
       if (args.expression !== undefined) params.expression = args.expression;
-      // Page-side loop: the extension keeps polling inside the page and returns
-      // once, instead of the wrapper round-tripping every WAIT_POLL_MS.
       const data = await callBridge(endpoint, "waitFor", params, budget + 5000);
       return { tabId: data.tabId, met: data.met === true, waitedMs: data.waitedMs };
     },
@@ -795,7 +769,7 @@ export function apply(ctx, config) {
       schema: { type: "object", additionalProperties: true },
       render: (_args, value) => [{
         type: "text",
-        text: `Tab ${value.tabId} 鈥?${value.chars} HTML characters${value.truncated ? ` (showing ${value.html.length})` : ""}:\n\n${value.html}`,
+        text: `Tab ${value.tabId} — ${value.chars} HTML characters${value.truncated ? ` (showing ${value.html.length})` : ""}:\n\n${value.html}`,
       }],
     },
     execute: async (args) => {
@@ -804,7 +778,7 @@ export function apply(ctx, config) {
       const { text, truncated } = clip(data.value, cap);
       return { tabId: data.tabId, chars: String(data.value ?? "").length, truncated, html: text };
     },
-    presentCall: (args) => ({ card: "generic", title: `Read HTML${args.match ? ` 路 ${args.match}` : ""}`, kind: "other" }),
+    presentCall: (args) => ({ card: "generic", title: `Read HTML${args.match ? ` · ${args.match}` : ""}`, kind: "other" }),
   });
 
   const activateTool = defineTool({
@@ -816,7 +790,7 @@ export function apply(ctx, config) {
       render: (_args, value) => [{ type: "text", text: `Activated tab ${value.activated}: ${value.title || "(no title)"}` }],
     },
     execute: async (args) => callBridge(endpoint, "activate", tabSelector(args), timeoutMs),
-    presentCall: (args) => ({ card: "generic", title: `Activate tab${args.match ? ` 路 ${args.match}` : ""}`, kind: "other" }),
+    presentCall: (args) => ({ card: "generic", title: `Activate tab${args.match ? ` · ${args.match}` : ""}`, kind: "other" }),
   });
 
   const closeTool = defineTool({
@@ -834,7 +808,7 @@ export function apply(ctx, config) {
       if (args.confirm !== true) throw new Error("browser_close requires confirm=true");
       return callBridge(endpoint, "close", tabSelector(args), timeoutMs);
     },
-    presentCall: (args) => ({ card: "generic", title: `Close tab${args.match ? ` 路 ${args.match}` : ""}`, kind: "other" }),
+    presentCall: (args) => ({ card: "generic", title: `Close tab${args.match ? ` · ${args.match}` : ""}`, kind: "other" }),
   });
 
   const reloadTool = defineTool({
@@ -846,7 +820,7 @@ export function apply(ctx, config) {
       render: (_args, value) => [{ type: "text", text: `Reloaded tab ${value.reloaded}.` }],
     },
     execute: async (args) => callBridge(endpoint, "reload", tabSelector(args), timeoutMs),
-    presentCall: (args) => ({ card: "generic", title: `Reload tab${args.match ? ` 路 ${args.match}` : ""}`, kind: "other" }),
+    presentCall: (args) => ({ card: "generic", title: `Reload tab${args.match ? ` · ${args.match}` : ""}`, kind: "other" }),
   });
 
   const scrollTool = defineTool({
@@ -869,7 +843,7 @@ export function apply(ctx, config) {
       const data = await callBridge(endpoint, "scroll", { ...tabSelector(args), deltaX, deltaY, x: args.x, y: args.y }, timeoutMs);
       return { tabId: data.tabId, deltaX: data.deltaX, deltaY: data.deltaY, x: data.x, y: data.y };
     },
-    presentCall: (args) => ({ card: "generic", title: `Scroll${args.match ? ` 路 ${args.match}` : ""}`, kind: "other" }),
+    presentCall: (args) => ({ card: "generic", title: `Scroll${args.match ? ` · ${args.match}` : ""}`, kind: "other" }),
   });
 
   const selectTool = defineTool({
@@ -877,6 +851,7 @@ export function apply(ctx, config) {
     description: "Choose an option in a native HTML select by ref or selector and by option value or exact visible label.",
     parameters: {
       ...TAB_PARAMS,
+      ...FRAME_PARAMS,
       ref: { type: "integer", description: "Select element ref from browser_snapshot." },
       selector: { type: "string", description: "CSS selector for the select element." },
       value: { type: "string", description: "Exact option value; provide this or label." },
@@ -889,7 +864,7 @@ export function apply(ctx, config) {
     execute: async (args) => {
       if ((args.ref === undefined) === !args.selector) throw new Error("provide exactly one of ref or selector");
       if ((args.value === undefined) === (args.label === undefined)) throw new Error("provide exactly one of value or label");
-      const params = { ...tabSelector(args), value: args.value, label: args.label };
+      const params = { ...tabSelector(args), ...frameSelector(args), value: args.value, label: args.label };
       if (args.ref !== undefined) params.ref = args.ref;
       if (args.selector !== undefined) params.selector = args.selector;
       const data = await callBridge(endpoint, "select", params, timeoutMs);
@@ -903,6 +878,7 @@ export function apply(ctx, config) {
     description: "Set a checkbox, radio, or role=checkbox/switch to the requested checked state using a real click.",
     parameters: {
       ...TAB_PARAMS,
+      ...FRAME_PARAMS,
       ref: { type: "integer", description: "Control ref from browser_snapshot." },
       selector: { type: "string", description: "CSS selector for the control." },
       checked: { type: "boolean", required: true, description: "Whether the control should be checked." },
@@ -918,7 +894,7 @@ export function apply(ctx, config) {
     },
     execute: async (args) => {
       if ((args.ref === undefined) === !args.selector) throw new Error("provide exactly one of ref or selector");
-      const params = { ...tabSelector(args), checked: args.checked };
+      const params = { ...tabSelector(args), ...frameSelector(args), checked: args.checked };
       if (args.ref !== undefined) params.ref = args.ref;
       if (args.selector !== undefined) params.selector = args.selector;
       return callBridge(endpoint, "check", params, timeoutMs);
@@ -949,7 +925,7 @@ export function apply(ctx, config) {
     name: "browser_cookies",
     description:
       "List the cookies Chrome currently holds, filtered by a domain or name substring. Values are never " +
-      "returned 鈥?only the domain, name and value length 鈥?so use this to check login/session presence, not " +
+      "returned — only the domain, name and value length — so use this to check login/session presence, not " +
       "to read secret values.",
     parameters: {
       filter: {
@@ -964,7 +940,7 @@ export function apply(ctx, config) {
           type: "text",
           text: value.total
             ? `${value.total} cookie(s) in tab ${value.tabId}:\n` +
-              value.cookies.map((c) => `${c.domain} 路 ${c.name} (${c.len} chars)`).join("\n")
+              value.cookies.map((c) => `${c.domain} · ${c.name} (${c.len} chars)`).join("\n")
             : `No cookies in tab ${value.tabId}.`,
         },
       ],
@@ -978,7 +954,7 @@ export function apply(ctx, config) {
       );
       return { tabId: data.tabId, total: data.total, cookies: data.cookies };
     },
-    presentCall: (args) => ({ card: "generic", title: `List cookies${args.filter ? ` 路 ${args.filter}` : ""}`, kind: "other" }),
+    presentCall: (args) => ({ card: "generic", title: `List cookies${args.filter ? ` · ${args.filter}` : ""}`, kind: "other" }),
   });
 
   const batchTool = defineTool({
@@ -995,6 +971,17 @@ export function apply(ctx, config) {
         required: true,
         description:
           "Ordered actions. Each item is {action, ...args}; action is one of click|type|select_option|check|scroll|click_at|key|wait_for|eval.",
+        items: {
+          type: "object",
+          required: ["action"],
+          properties: {
+            action: {
+              type: "string",
+              description: "Action name: click|type|select_option|check|scroll|click_at|key|wait_for|eval.",
+            },
+          },
+          additionalProperties: true,
+        },
       },
     },
     output: {
@@ -1181,7 +1168,7 @@ export function apply(ctx, config) {
   const uploadTool = defineTool({
     name: "browser_upload",
     description:
-      "Set the files on an <input type=file> using real local paths, which no click can do 鈥?the OS file " +
+      "Set the files on an <input type=file> using real local paths, which no click can do — the OS file " +
       "dialog is outside the page. Paths must exist on this machine; the browser reads them directly.",
     parameters: {
       ...TAB_PARAMS,
@@ -1255,7 +1242,7 @@ export function apply(ctx, config) {
     name: "browser_drag",
     description:
       "Drag from one point or element to another with the real mouse, moving in intermediate steps while the " +
-      "button is held 鈥?a single jump is ignored by most drag-and-drop libraries. Endpoints take either " +
+      "button is held — a single jump is ignored by most drag-and-drop libraries. Endpoints take either " +
       "CSS-pixel x/y or ref/selector.",
     parameters: {
       ...TAB_PARAMS,
