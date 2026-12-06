@@ -6,7 +6,16 @@ const BRIDGE = "http://127.0.0.1:9231";
 let polling = false;
 let tokenPromise;
 const nextRefByTab = new Map();
-chrome.tabs.onRemoved.addListener((tabId) => nextRefByTab.delete(tabId));
+const attachingByTab = new Map();
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  for (const key of Array.from(nextRefByTab.keys())) {
+    if (key === tabId || String(key).startsWith(`${tabId}:`)) {
+      nextRefByTab.delete(key);
+    }
+  }
+  attachingByTab.delete(tabId);
+});
 
 async function getBridgeToken() {
   if (!tokenPromise) {
@@ -44,10 +53,19 @@ const tabsUpdate = (id, p) => new Promise((r) => chrome.tabs.update(id, p, r));
 const tabsCreate = (p) => new Promise((r) => chrome.tabs.create(p, r));
 
 async function attach(tabId) {
-  const targets = await chrome.debugger.getTargets();
-  const t = targets.find((x) => x.tabId === tabId);
-  if (t && t.attached) return;
-  await chrome.debugger.attach({ tabId }, "1.3");
+  if (attachingByTab.has(tabId)) {
+    return attachingByTab.get(tabId);
+  }
+  const task = (async () => {
+    const targets = await chrome.debugger.getTargets();
+    const t = targets.find((x) => x.tabId === tabId);
+    if (t && t.attached) return;
+    await chrome.debugger.attach({ tabId }, "1.3");
+  })().finally(() => {
+    attachingByTab.delete(tabId);
+  });
+  attachingByTab.set(tabId, task);
+  return task;
 }
 
 function send(tabId, method, params) {
@@ -196,7 +214,7 @@ function targetExpr(p) {
       const s = window["__dshAgentBridgeRefState_v1"];
       const e = s && s.byRef.get(${Number(p.ref)});
       if (!e || !e.isConnected) return null;
-      e.scrollIntoView({block: "center", inline: "center"});
+      e.scrollIntoView({behavior: "instant", block: "center", inline: "center"});
       const r = e.getBoundingClientRect();
       return {x: r.x + r.width / 2, y: r.y + r.height / 2, w: r.width, h: r.height};
     })()`;
@@ -205,7 +223,7 @@ function targetExpr(p) {
     return `(() => {
       const e = document.querySelector(${sel(p.selector)});
       if (!e) return null;
-      e.scrollIntoView({block: "center", inline: "center"});
+      e.scrollIntoView({behavior: "instant", block: "center", inline: "center"});
       const r = e.getBoundingClientRect();
       return {x: r.x + r.width / 2, y: r.y + r.height / 2, w: r.width, h: r.height};
     })()`;
@@ -231,7 +249,6 @@ async function targetBox(tabId, frame, p) {
     }
     return box;
   }
-  await send(tabId, "DOM.getDocument", { depth: 0 });
   const owner = await send(tabId, "DOM.getFrameOwner", { frameId: fid });
   if (!owner || !owner.nodeId) throw new Error("frame owner element not found");
   await send(tabId, "DOM.requestChildNodes", { nodeId: owner.nodeId, pierce: true, depth: 2 });
@@ -241,13 +258,14 @@ async function targetBox(tabId, frame, p) {
   let selector;
   let mark = null;
   if (Number.isInteger(p.ref)) {
-    mark = "dsh-dom-ref-" + p.ref + "-" + Date.now().toString(36);
+    mark = "dsh-dom-ref-" + Number(p.ref) + "-" + Date.now().toString(36);
     const ok = await evaluateIn(
       tabId,
       `(() => {
         const s = window["__dshAgentBridgeRefState_v1"];
         const e = s && s.byRef.get(${Number(p.ref)});
         if (!e || !e.isConnected) return false;
+        e.scrollIntoView({behavior: "instant", block: "center", inline: "center"});
         e.setAttribute("data-dsh-dom-ref", ${JSON.stringify(mark)});
         return true;
       })()`,
@@ -257,6 +275,14 @@ async function targetBox(tabId, frame, p) {
     selector = `[data-dsh-dom-ref="${mark}"]`;
   } else if (p.selector) {
     selector = String(p.selector);
+    await evaluateIn(
+      tabId,
+      `(() => {
+        const e = document.querySelector(${sel(selector)});
+        if (e) e.scrollIntoView({behavior: "instant", block: "center", inline: "center"});
+      })()`,
+      fid,
+    ).catch(() => {});
   } else {
     throw new Error("target needs ref from snapshot or selector");
   }
@@ -285,6 +311,13 @@ async function targetBox(tabId, frame, p) {
     y += (quad[1] + quad[3] + quad[5] + quad[7]) / 4;
   }
   return { x: x / list.length, y: y / list.length };
+}
+
+function copyFrameParams(src, dst) {
+  if (!src || !dst) return;
+  if (src.frameId !== undefined) dst.frameId = src.frameId;
+  if (src.frameUrl !== undefined) dst.frameUrl = src.frameUrl;
+  if (src.frameIndex !== undefined) dst.frameIndex = src.frameIndex;
 }
 
 async function execute(cmd) {
@@ -342,8 +375,9 @@ async function execute(cmd) {
       const t = await pickTab(p);
       if (!t) throw new Error("no matching tab");
       await attach(t.id);
-      const value = await evaluate(t.id, p.expr);
-      return { tabId: t.id, value };
+      const frame = await resolveFrame(t.id, p);
+      const value = await evaluateIn(t.id, p.expr, evalFrameId(frame));
+      return { tabId: t.id, frameId: frame.frameId, value };
     }
 
     case "text": {
@@ -366,10 +400,13 @@ async function execute(cmd) {
       const t = await pickTab(p);
       if (!t) throw new Error("no matching tab");
       await attach(t.id);
+      const frame = await resolveFrame(t.id, p);
+      const fid = evalFrameId(frame);
+      const refScopeKey = `${t.id}:${frame.frameId}`;
       const max = Number.isInteger(p.max) ? Math.min(500, Math.max(1, p.max)) : 150;
       const diff = p.diff === true;
-      const firstRef = nextRefByTab.get(t.id) || 1;
-      const data = await evaluate(
+      const firstRef = nextRefByTab.get(refScopeKey) || 1;
+      const data = await evaluateIn(
         t.id,
         `(() => {
           const key = "__dshAgentBridgeRefState_v1";
@@ -436,10 +473,11 @@ async function execute(cmd) {
             for (const e of document.querySelectorAll("label")) addContext("label", e.innerText || e.textContent);
             for (const e of document.querySelectorAll("th")) addContext("table-header", e.innerText || e.textContent);
           }
-          return { tabId: ${t.id}, url: location.href, title: document.title, total: ${diff} ? finalNodes.length : visible.length, nodes: finalNodes, changed: ${diff} ? finalNodes.length : null, removed, truncated: visible.length > ${max}, iframes: document.querySelectorAll("iframe").length, refs: true, nextRef: state.next, context };
-        })()`
+          return { tabId: ${t.id}, frameId: ${JSON.stringify(frame.frameId)}, url: location.href, title: document.title, total: ${diff} ? finalNodes.length : visible.length, nodes: finalNodes, changed: ${diff} ? finalNodes.length : null, removed, truncated: visible.length > ${max}, iframes: document.querySelectorAll("iframe").length, refs: true, nextRef: state.next, context };
+        })()`,
+        fid,
       );
-      if (Number.isInteger(data.nextRef)) nextRefByTab.set(t.id, data.nextRef);
+      if (Number.isInteger(data.nextRef)) nextRefByTab.set(refScopeKey, data.nextRef);
       return data;
     }
 
@@ -503,6 +541,8 @@ async function execute(cmd) {
       const t = await pickTab(p);
       if (!t) throw new Error("no matching tab");
       await attach(t.id);
+      const frame = await resolveFrame(t.id, p);
+      const fid = evalFrameId(frame);
       if ((Number.isInteger(p.ref) && !!p.selector) || (!Number.isInteger(p.ref) && !p.selector)) {
         throw new Error("select needs exactly one of ref or selector");
       }
@@ -510,7 +550,7 @@ async function execute(cmd) {
       const target = Number.isInteger(p.ref)
         ? `(() => { const s = window["__dshAgentBridgeRefState_v1"]; return s && s.byRef.get(${Number(p.ref)}); })()`
         : `document.querySelector(${sel(p.selector)})`;
-      const result = await evaluate(
+      const result = await evaluateIn(
         t.id,
         `(() => {
           const e = ${target};
@@ -522,23 +562,26 @@ async function execute(cmd) {
             ? `options.find((o) => o.value === ${sel(String(p.value))})`
             : `options.find((o) => (o.label || o.textContent || "").trim() === ${sel(String(p.label))})`};
           if (!option || option.disabled) return {error: "matching option not found or disabled"};
-          e.scrollIntoView({block: "center", inline: "center"});
+          e.scrollIntoView({behavior: "instant", block: "center", inline: "center"});
           const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set;
           setter.call(e, option.value);
           e.dispatchEvent(new Event("input", {bubbles: true}));
           e.dispatchEvent(new Event("change", {bubbles: true}));
           const selected = e.selectedOptions[0];
           return {value: e.value, label: selected ? (selected.label || selected.textContent || "").trim() : ""};
-        })()`
+        })()`,
+        fid,
       );
       if (result && result.error) throw new Error(result.error);
-      return { tabId: t.id, value: result.value, label: result.label };
+      return { tabId: t.id, frameId: frame.frameId, value: result.value, label: result.label };
     }
 
     case "check": {
       const t = await pickTab(p);
       if (!t) throw new Error("no matching tab");
       await attach(t.id);
+      const frame = await resolveFrame(t.id, p);
+      const fid = evalFrameId(frame);
       if ((Number.isInteger(p.ref) && !!p.selector) || (!Number.isInteger(p.ref) && !p.selector)) {
         throw new Error("check needs exactly one of ref or selector");
       }
@@ -546,7 +589,7 @@ async function execute(cmd) {
       const target = Number.isInteger(p.ref)
         ? `(() => { const s = window["__dshAgentBridgeRefState_v1"]; return s && s.byRef.get(${Number(p.ref)}); })()`
         : `document.querySelector(${sel(p.selector)})`;
-      const before = await evaluate(
+      const before = await evaluateIn(
         t.id,
         `(() => {
           const e = ${target};
@@ -558,24 +601,25 @@ async function execute(cmd) {
           if (e.disabled || e.getAttribute("aria-disabled") === "true") return {error: "control is disabled"};
           const current = native ? !!e.checked : e.getAttribute("aria-checked") === "true";
           if (native && e.type === "radio" && ${p.checked === false} && current) return {error: "a checked radio control cannot be unchecked directly"};
-          e.scrollIntoView({block: "center", inline: "center"});
-          const r = e.getBoundingClientRect();
-          return {current, x: r.x + r.width / 2, y: r.y + r.height / 2};
-        })()`
+          return {current};
+        })()`,
+        fid,
       );
       if (before && before.error) throw new Error(before.error);
       if (!before) throw new Error("control target not found");
       if (before.current !== p.checked) {
-        await send(t.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x: before.x, y: before.y });
-        await send(t.id, "Input.dispatchMouseEvent", { type: "mousePressed", x: before.x, y: before.y, button: "left", clickCount: 1, buttons: 1 });
-        await send(t.id, "Input.dispatchMouseEvent", { type: "mouseReleased", x: before.x, y: before.y, button: "left", clickCount: 1, buttons: 0 });
+        const box = await targetBox(t.id, frame, p);
+        await send(t.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y });
+        await send(t.id, "Input.dispatchMouseEvent", { type: "mousePressed", x: box.x, y: box.y, button: "left", clickCount: 1, buttons: 1 });
+        await send(t.id, "Input.dispatchMouseEvent", { type: "mouseReleased", x: box.x, y: box.y, button: "left", clickCount: 1, buttons: 0 });
       }
-      const actual = await evaluate(
+      const actual = await evaluateIn(
         t.id,
         `(() => { const e = ${target}; if (!e || !e.isConnected) return null;
-          return e instanceof HTMLInputElement ? !!e.checked : e.getAttribute("aria-checked") === "true"; })()`
+          return e instanceof HTMLInputElement ? !!e.checked : e.getAttribute("aria-checked") === "true"; })()`,
+        fid,
       );
-      return { tabId: t.id, checked: actual === true, requested: p.checked, verified: actual === p.checked };
+      return { tabId: t.id, frameId: frame.frameId, checked: actual === true, requested: p.checked, verified: actual === p.checked };
     }
 
     case "clickAt": {
@@ -615,14 +659,16 @@ async function execute(cmd) {
       const t = await pickTab(p);
       if (!t) throw new Error("no matching tab");
       await attach(t.id);
+      const frame = await resolveFrame(t.id, p);
+      const fid = evalFrameId(frame);
       if (Number.isInteger(p.ref)) {
-        const ok = await evaluate(
+        const ok = await evaluateIn(
           t.id,
           `(() => {
             const state = window["__dshAgentBridgeRefState_v1"];
             const e = state && state.byRef.get(${Number(p.ref)});
             if (!e || !e.isConnected) return false;
-            e.scrollIntoView({block: "center"});
+            e.scrollIntoView({behavior: "instant", block: "center"});
             e.focus();
             if (e.isContentEditable) {
               const range = document.createRange();
@@ -634,21 +680,31 @@ async function execute(cmd) {
               e.select();
             }
             return true;
-          })()`
+          })()`,
+          fid,
         );
         if (!ok) throw new Error("stale or unknown ref: " + p.ref);
       } else if (p.selector) {
-        const ok = await evaluate(
+        const ok = await evaluateIn(
           t.id,
           `(() => { const e = document.querySelector(${sel(p.selector)}); if (!e) return false;
-            e.scrollIntoView({block:'center'}); e.focus();
-            if (e.select && e.tagName !== 'SELECT') e.select();
-            return true; })()`
+            e.scrollIntoView({behavior: "instant", block: "center"}); e.focus();
+            if (e.isContentEditable) {
+              const range = document.createRange();
+              range.selectNodeContents(e);
+              const selection = window.getSelection();
+              selection.removeAllRanges();
+              selection.addRange(range);
+            } else if (e.select && e.tagName !== 'SELECT') {
+              e.select();
+            }
+            return true; })()`,
+          fid,
         );
         if (!ok) throw new Error("selector not found: " + p.selector);
       }
       await send(t.id, "Input.insertText", { text: p.text });
-      return { tabId: t.id, typed: String(p.text).length };
+      return { tabId: t.id, frameId: frame.frameId, typed: String(p.text).length };
     }
 
     case "key": {
@@ -667,8 +723,6 @@ async function execute(cmd) {
       await attach(t.id);
       const frame = await resolveFrame(t.id, p);
       const box = await targetBox(t.id, frame, p);
-      // A real hover is a move plus a short dwell; single-shot moves are often
-      // ignored by menus that open on mouseenter after a tick.
       await send(t.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y, buttons: 0 });
       await new Promise((r) => setTimeout(r, 80));
       await send(t.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x + 1, y: box.y, buttons: 0 });
@@ -773,8 +827,6 @@ async function execute(cmd) {
       await send(t.id, "Input.dispatchMouseEvent", {
         type: "mousePressed", x: a.x, y: a.y, button: "left", clickCount: 1, buttons: 1,
       });
-      // HTML5 drag-and-drop needs intermediate moves with the button held down;
-      // a single jump from source to target is ignored by most libraries.
       for (let i = 1; i <= steps; i += 1) {
         const x = a.x + ((b.x - a.x) * i) / steps;
         const y = a.y + ((b.y - a.y) * i) / steps;
@@ -810,28 +862,29 @@ async function execute(cmd) {
         format: "png",
         captureBeyondViewport: !!p.full,
       };
-      // clip is in CSS pixels of the page (not the viewport), so add scroll
-      // offsets; Chrome multiplies by deviceScaleFactor itself.
       const clip = p.clip && typeof p.clip === "object" ? p.clip : null;
       if (clip) {
-        const x = Number(clip.x);
-        const y = Number(clip.y);
-        const width = Number(clip.width);
-        const height = Number(clip.height);
-        if (![x, y, width, height].every(Number.isFinite) || width <= 0 || height <= 0) {
-          throw new Error("clip needs finite x, y, width > 0 and height > 0 (CSS pixels)");
-        }
         if (clip.selector) {
           const box = await evaluate(
             t.id,
             `(() => { const e = document.querySelector(${sel(String(clip.selector))}); if (!e) return null;
-              e.scrollIntoView({block: "center", inline: "center"});
+              e.scrollIntoView({behavior: "instant", block: "center", inline: "center"});
               const r = e.getBoundingClientRect();
               return {x: r.x + scrollX, y: r.y + scrollY, width: r.width, height: r.height}; })()`,
           );
           if (!box) throw new Error("clip selector not found: " + clip.selector);
+          if (box.width <= 0 || box.height <= 0) {
+            throw new Error("clip selector target has zero width or height: " + clip.selector);
+          }
           opts.clip = { x: box.x, y: box.y, width: box.width, height: box.height, scale: clip.scale || 1 };
         } else {
+          const x = Number(clip.x);
+          const y = Number(clip.y);
+          const width = Number(clip.width);
+          const height = Number(clip.height);
+          if (![x, y, width, height].every(Number.isFinite) || width <= 0 || height <= 0) {
+            throw new Error("clip needs finite x, y, width > 0 and height > 0 (CSS pixels)");
+          }
           opts.clip = { x: x + viewport.scrollX, y: y + viewport.scrollY, width, height, scale: clip.scale || 1 };
         }
       }
@@ -869,6 +922,8 @@ async function execute(cmd) {
         const step = steps[i] || {};
         const action = String(step.action || "").toLowerCase();
         let sub = { action };
+        copyFrameParams(p, sub);
+        copyFrameParams(step, sub);
         let summary;
         switch (action) {
           case "click":
@@ -876,6 +931,27 @@ async function execute(cmd) {
             if (step.selector !== undefined) sub.selector = step.selector;
             if (sub.ref === undefined && sub.selector === undefined) throw new Error("batch click needs ref or selector");
             summary = `click ${sub.ref !== undefined ? `ref ${sub.ref}` : sub.selector}`;
+            break;
+          case "hover":
+            if (step.ref !== undefined) sub.ref = step.ref;
+            if (step.selector !== undefined) sub.selector = step.selector;
+            if (sub.ref === undefined && sub.selector === undefined) throw new Error("batch hover needs ref or selector");
+            summary = `hover ${sub.ref !== undefined ? `ref ${sub.ref}` : sub.selector}`;
+            break;
+          case "context_click":
+          case "contextclick":
+            sub.action = "contextClick";
+            if (step.ref !== undefined) sub.ref = step.ref;
+            if (step.selector !== undefined) sub.selector = step.selector;
+            if (sub.ref === undefined && sub.selector === undefined) throw new Error("batch context_click needs ref or selector");
+            summary = `context_click ${sub.ref !== undefined ? `ref ${sub.ref}` : sub.selector}`;
+            break;
+          case "drag":
+            sub.from = step.from;
+            sub.to = step.to;
+            if (step.steps !== undefined) sub.steps = step.steps;
+            if (step.holdMs !== undefined) sub.holdMs = step.holdMs;
+            summary = "drag";
             break;
           case "type":
             if (typeof step.text !== "string") throw new Error("batch type needs text");
@@ -979,11 +1055,15 @@ async function execute(cmd) {
 async function pollLoop() {
   if (polling) return;
   polling = true;
+  let backoffMs = 1500;
   for (;;) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 28000);
     try {
-      const res = await bridgeFetch("/poll?wait=20", { cache: "no-store" });
+      const res = await bridgeFetch("/poll?wait=20", { cache: "no-store", signal: ctrl.signal });
       if (!res.ok) throw new Error("relay poll failed: " + res.status);
       const cmd = await res.json();
+      backoffMs = 1500;
       if (!cmd || cmd.none) continue;
       let out;
       try {
@@ -998,7 +1078,10 @@ async function pollLoop() {
       });
       if (!posted.ok) throw new Error("relay result post failed: " + posted.status);
     } catch (e) {
-      await new Promise((r) => setTimeout(r, 1500));
+      await new Promise((r) => setTimeout(r, backoffMs));
+      backoffMs = Math.min(5000, Math.round(backoffMs * 1.5));
+    } finally {
+      clearTimeout(timer);
     }
   }
 }

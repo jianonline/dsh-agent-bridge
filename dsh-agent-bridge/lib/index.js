@@ -306,13 +306,14 @@ export function apply(ctx, config) {
   const snapshotTool = defineTool({
     name: "browser_snapshot",
     description:
-      "Take a semantic snapshot of a Chrome tab: every visible interactive element — links, buttons, inputs, " +
-      "selects and custom role=... widgets — numbered with a [ref]. Call this before acting on a page you have " +
-      "not looked at, then pass that number to browser_click or browser_type as ref. A ref tracks the element " +
-      "itself, not a CSS path, so it survives re-renders and re-ordering and goes stale only when the page " +
-      "navigates — take a new snapshot then. Prefer ref over guessing a CSS selector.",
+      "Take a semantic snapshot of a Chrome tab (or an iframe when frameId/frameUrl/frameIndex is set): " +
+      "every visible interactive element — links, buttons, inputs, selects and custom role=... widgets — " +
+      "numbered with a [ref]. Call this before acting on a page you have not looked at, then pass that number " +
+      "to browser_click or browser_type as ref. A ref tracks the element itself, not a CSS path, so it survives " +
+      "re-renders and re-ordering and goes stale only when the page navigates — take a new snapshot then.",
     parameters: {
       ...TAB_PARAMS,
+      ...FRAME_PARAMS,
       text: {
         type: "boolean",
         description:
@@ -332,8 +333,8 @@ export function apply(ctx, config) {
       diff: {
         type: "boolean",
         description:
-          "Only list elements that are new or changed since the last snapshot in this tab (reuses stable refs). " +
-          "Good for watching a page update without re-reading everything. First call in a tab returns nothing; " +
+          "Only list elements that are new or changed since the last snapshot in this tab/frame (reuses stable refs). " +
+          "Good for watching a page update without re-reading everything. First call returns nothing; " +
           "make a plain snapshot first to seed the baseline.",
       },
     },
@@ -362,7 +363,7 @@ export function apply(ctx, config) {
           .filter(Boolean)
           .join(" · ");
         const notes = [];
-        if (value.iframes) notes.push(`${value.iframes} iframe(s) not listed (use browser_frames)`);
+        if (value.iframes) notes.push(`${value.iframes} child iframe(s) present (use browser_frames)`);
         if (!value.refs) notes.push("refs are not addressable here — fall back to selector");
         const tail = value.nodes.length
           ? "Act with browser_click / browser_type using ref: <number>."
@@ -387,7 +388,7 @@ export function apply(ctx, config) {
       const data = await callBridge(
         endpoint,
         "snapshot",
-        { ...tabSelector(args), max: cap, text: args.text === true, diff: args.diff === true },
+        { ...tabSelector(args), ...frameSelector(args), max: cap, text: args.text === true, diff: args.diff === true },
         timeoutMs,
       );
       let nodes = Array.isArray(data.nodes) ? data.nodes : [];
@@ -404,6 +405,7 @@ export function apply(ctx, config) {
       }
       return {
         tabId: data.tabId,
+        frameId: data.frameId,
         url: data.url,
         title: data.title,
         total: data.total,
@@ -612,6 +614,7 @@ export function apply(ctx, config) {
       "Await promises, and use it for reading page state that innerText does not expose.",
     parameters: {
       ...TAB_PARAMS,
+      ...FRAME_PARAMS,
       expr: {
         type: "string",
         required: true,
@@ -628,7 +631,7 @@ export function apply(ctx, config) {
       ],
     },
     execute: async (args) => {
-      const data = await callBridge(endpoint, "eval", { ...tabSelector(args), expr: args.expr }, timeoutMs);
+      const data = await callBridge(endpoint, "eval", { ...tabSelector(args), ...frameSelector(args), expr: args.expr }, timeoutMs);
       return { tabId: data.tabId, value: data.value };
     },
     presentCall: () => ({ card: "generic", title: "Evaluate in page", kind: "other" }),
@@ -962,22 +965,23 @@ export function apply(ctx, config) {
     description:
       "Run several browser actions in order against the same tab with a single call, so filling a form does " +
       "not cost one tool round-trip per field. Each step reuses the arguments of a single browser_* tool " +
-      "(click, type, select_option, check, scroll, click_at, key, wait_for, eval). Steps run sequentially; " +
-      "if one fails the rest are skipped and the error is returned.",
+      "(click, hover, context_click, drag, type, select_option, check, scroll, click_at, key, wait_for, eval). " +
+      "Steps run sequentially; if one fails the rest are skipped and the error is returned.",
     parameters: {
       ...TAB_PARAMS,
+      ...FRAME_PARAMS,
       steps: {
         type: "array",
         required: true,
         description:
-          "Ordered actions. Each item is {action, ...args}; action is one of click|type|select_option|check|scroll|click_at|key|wait_for|eval.",
+          "Ordered actions. Each item is {action, ...args}; action is one of click|hover|context_click|drag|type|select_option|check|scroll|click_at|key|wait_for|eval.",
         items: {
           type: "object",
           required: ["action"],
           properties: {
             action: {
               type: "string",
-              description: "Action name: click|type|select_option|check|scroll|click_at|key|wait_for|eval.",
+              description: "Action name: click|hover|context_click|drag|type|select_option|check|scroll|click_at|key|wait_for|eval.",
             },
           },
           additionalProperties: true,
@@ -996,13 +1000,15 @@ export function apply(ctx, config) {
     execute: async (args) => {
       if (!Array.isArray(args.steps) || !args.steps.length) throw new Error("browser_batch needs a non-empty steps array");
       const tab = tabSelector(args);
+      const topFrame = frameSelector(args);
       const results = [];
       let done = 0;
       for (let i = 0; i < args.steps.length; i += 1) {
         const step = args.steps[i] || {};
         const action = String(step.action || "").toLowerCase();
+        const stepFrame = { ...topFrame, ...frameSelector(step) };
         let bridgeAction;
-        let params = { ...tab };
+        let params = { ...tab, ...stepFrame };
         let summary;
         try {
           switch (action) {
@@ -1012,6 +1018,28 @@ export function apply(ctx, config) {
               if (step.selector !== undefined) params.selector = step.selector;
               if (params.ref === undefined && !params.selector) throw new Error("click needs ref or selector");
               summary = `click ${step.ref !== undefined ? `ref ${step.ref}` : step.selector}`;
+              break;
+            case "hover":
+              bridgeAction = "hover";
+              if (step.ref !== undefined) params.ref = step.ref;
+              if (step.selector !== undefined) params.selector = step.selector;
+              if (params.ref === undefined && !params.selector) throw new Error("hover needs ref or selector");
+              summary = `hover ${step.ref !== undefined ? `ref ${step.ref}` : step.selector}`;
+              break;
+            case "context_click":
+              bridgeAction = "contextClick";
+              if (step.ref !== undefined) params.ref = step.ref;
+              if (step.selector !== undefined) params.selector = step.selector;
+              if (params.ref === undefined && !params.selector) throw new Error("context_click needs ref or selector");
+              summary = `context_click ${step.ref !== undefined ? `ref ${step.ref}` : step.selector}`;
+              break;
+            case "drag":
+              bridgeAction = "drag";
+              params.from = step.from;
+              params.to = step.to;
+              if (step.steps !== undefined) params.steps = step.steps;
+              if (step.holdMs !== undefined) params.holdMs = step.holdMs;
+              summary = "drag";
               break;
             case "type":
               bridgeAction = "type";
