@@ -1,6 +1,6 @@
 # DSH Agent Bridge
 
-> **Version**: Bundle / Relay / MCP `1.5.0` · Chrome Extension `1.9.0`  
+> **Version**: Bundle / Relay / MCP / CLI `1.6.0` · Chrome Extension `1.10.0`  
 > **Docs**: [安装与使用说明 (中文)](INSTALL.md) · [Changelog (EN)](CHANGELOG.md) · [更新日志 (中文)](CHANGELOG.zh-CN.md) · [Release Notes](RELEASE_NOTES.md)
 
 A **local-only** Chrome MV3 extension + loopback relay (`127.0.0.1:9231`) + **DSH bundle** + **zero-dependency MCP stdio server** that lets AI agents drive tabs in your **real Chrome profile** (preserving your existing logins, sessions, extensions, and cookies) via `chrome.debugger` (CDP).
@@ -67,6 +67,13 @@ powershell -ExecutionPolicy Bypass -File install\install-windows.ps1
   # or: node mcp-server/index.mjs --print-config
   ```
   Paste the generated `mcpServers` block into your client's MCP configuration file.
+- **Terminal / Shell Agents (Zero-Dependency CLI)**:
+  ```bash
+  node scripts/cli.mjs ping
+  node scripts/cli.mjs tabs --json
+  node scripts/cli.mjs snapshot --filter "登录"
+  node scripts/cli.mjs shot --full --format jpeg --quality 80
+  ```
 
 ## Verification
 
@@ -82,10 +89,11 @@ node scripts/check.mjs
 | --- | --- |
 | `chrome-cdp/agent-bridge/server.py` | Localhost loopback relay (`127.0.0.1:9231`) |
 | `chrome-cdp/agent-bridge/extension/` | Chrome MV3 extension (CDP driver, ON/OFF badge) |
-| `dsh-agent-bridge/` | DSH plugin bundle (`package.json`, `cordis.patch.yml`, `lib/index.js`) |
-| `mcp-server/index.mjs` | Zero-dependency MCP stdio server for non-DSH agents |
+| `dsh-agent-bridge/` | DSH plugin bundle (`package.json`, `cordis.patch.yml`, `lib/core.js` shared core, `lib/index.js`) |
+| `mcp-server/index.mjs` | Zero-dependency MCP stdio server for non-DSH agents (reuses `lib/core.js`) |
+| `scripts/cli.mjs` | Zero-dependency lightweight CLI for terminal debugging and shell agents (reuses `lib/core.js`) |
 | `install/` | One-click installers/upgraders for macOS, Linux, and Windows |
-| `scripts/check.mjs` | Syntax, DSH schema, live relay, and live MCP E2E verifier |
+| `scripts/check.mjs` | Syntax, DSH schema, live relay, live MCP, and live CLI E2E verifier |
 | `INSTALL.md` | Detailed Chinese installation, security, and 32-tool reference |
 | `CHANGELOG.md` / `CHANGELOG.zh-CN.md` | Full English and Chinese version history |
 | `RELEASE_NOTES.md` | Bilingual release notes for the current version |

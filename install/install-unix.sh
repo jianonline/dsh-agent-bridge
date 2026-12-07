@@ -216,7 +216,7 @@ if [ "$DEST_ROOT" != "$SRC_ROOT" ]; then
   say "installed into: $DEST_ROOT"
 fi
 
-chmod +x "$DEST_ROOT/start-bridge.sh" "$DEST_ROOT/install/install-unix.sh" "$DEST_ROOT/mcp-server/index.mjs" 2>/dev/null || true
+chmod +x "$DEST_ROOT/start-bridge.sh" "$DEST_ROOT/install/install-unix.sh" "$DEST_ROOT/mcp-server/index.mjs" "$DEST_ROOT/scripts/cli.mjs" 2>/dev/null || true
 
 RELAY_DIR="$DEST_ROOT/chrome-cdp/agent-bridge"
 EXT_DIR="$RELAY_DIR/extension"

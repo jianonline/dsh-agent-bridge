@@ -3,6 +3,16 @@
 All notable changes to **dsh-agent-bridge** are documented in this file.  
 中文更新日志请见 [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)。
 
+## [1.6.0] - 2026-12-06
+
+### Added
+- **Shared core module (`dsh-agent-bridge/lib/core.js`)**: Extracted framework-agnostic token discovery, `callBridge`, `probeHealth`, `KEY_MAP`/`resolveKey`/`resolveModifiers`, `tabSelector`/`frameSelector`, `clip`, `normalizeBatchSteps`, and screenshot helpers into a single self-contained ESM module inside `dsh-agent-bridge/lib/` (keeping DSH profile copies 100% self-contained) shared by the DSH plugin, MCP server, and CLI.
+- **Lightweight zero-dependency CLI (`scripts/cli.mjs`)**: Added a standalone CLI (`health`, `ping`, `tabs`, `snapshot`, `text`, `goto`, `open`, `history`, `click`, `type`, `key`, `shot`, `eval`, and raw `call <action> [jsonParams]`, with `--json` output) for terminal debugging and shell-capable agents.
+- **Expanded E2E tests (`scripts/check.mjs`)**: Added syntax checks for `core.js` and `cli.mjs`, plus live CLI `health` and `ping --json` integration tests against `server.py`.
+
+### Changed
+- Refactored `dsh-agent-bridge/lib/index.js` and `mcp-server/index.mjs` to import shared helpers from `dsh-agent-bridge/lib/core.js`, removing ~450 lines of duplicated client code.
+
 ## [1.5.0] - 2026-12-06
 
 ### Fixed

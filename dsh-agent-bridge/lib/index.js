@@ -1,20 +1,28 @@
 /**
  * dsh-agent-bridge — model-facing tools over the local DSH Agent Bridge.
- *
- * The bridge is a Chrome extension (chrome.debugger == CDP on the user's own
- * tabs) plus a loopback relay on 127.0.0.1:9231. This plugin only owns the
- * model-facing schemas, argument validation, result shaping and presentation;
- * every action is a JSON POST to the relay.
+ * Shared transport/token/key helpers live in ./core.js.
  *
  * @module dsh-agent-bridge
  */
 import z from "@deepseek-ai/schemastery";
 import { defineTool } from "@deepseek-ai/dsh-tools";
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import {
+  DEFAULT_SNAP_MAX,
+  DEFAULT_TEXT_MAX,
+  DEFAULT_WAIT_MS,
+  FRAME_PARAMS,
+  TAB_PARAMS,
+  callBridge,
+  clip,
+  frameSelector,
+  probeHealth,
+  resolveKey,
+  resolveModifiers,
+  tabSelector,
+} from "./core.js";
 
 /** Cordis plugin name used by loader diagnostics. */
 export const name = "agent-bridge";
@@ -27,275 +35,6 @@ export const Config = z.object({
   endpoint: z.string().default("http://127.0.0.1:9231"),
   timeoutMs: z.number().default(60000),
 });
-
-/** Default cap on characters returned by a page read. */
-const DEFAULT_TEXT_MAX = 20000;
-
-/** Default budget for `browser_wait_for`. */
-const DEFAULT_WAIT_MS = 15000;
-
-/**
- * Shared machine-local token; never printed in tool results.
- *
- * Resolution order (first readable file wins), so the same package works on
- * Windows, macOS and Linux without embedding a machine-specific path:
- *   1. $DSH_AGENT_BRIDGE_TOKEN_FILE
- *   2. <package>/bridge-token.txt                               (flat deployment)
- *   3. <package>/chrome-cdp/agent-bridge/bridge-token.txt       (nested deployment)
- *   4. <package>/../chrome-cdp/agent-bridge/bridge-token.txt    (source checkout)
- *   5. $XDG_CONFIG_HOME|~/.config/dsh-agent-bridge/bridge-token.txt
- *   6. %LOCALAPPDATA%\dsh-agent-bridge\bridge-token.txt         (Windows)
- */
-const PKG_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-
-function tokenCandidates() {
-  const out = [];
-  if (process.env.DSH_AGENT_BRIDGE_TOKEN_FILE) out.push(process.env.DSH_AGENT_BRIDGE_TOKEN_FILE);
-  out.push(join(PKG_ROOT, "bridge-token.txt"));
-  out.push(join(PKG_ROOT, "chrome-cdp", "agent-bridge", "bridge-token.txt"));
-  out.push(join(PKG_ROOT, "..", "chrome-cdp", "agent-bridge", "bridge-token.txt"));
-  const configHome =
-    process.env.XDG_CONFIG_HOME || (homedir() ? join(homedir(), ".config") : "");
-  if (configHome) out.push(join(configHome, "dsh-agent-bridge", "bridge-token.txt"));
-  if (process.env.LOCALAPPDATA) {
-    out.push(join(process.env.LOCALAPPDATA, "dsh-agent-bridge", "bridge-token.txt"));
-  }
-  return out;
-}
-
-let bridgeTokenPromise;
-
-async function getBridgeToken() {
-  if (!bridgeTokenPromise) {
-    bridgeTokenPromise = (async () => {
-      const tried = [];
-      for (const file of tokenCandidates()) {
-        let value;
-        try {
-          value = await readFile(file, "utf8");
-        } catch {
-          tried.push(file);
-          continue;
-        }
-        const token = value.trim();
-        if (token.length < 40) {
-          throw new Error(`browser bridge: local token file is too short: ${file}`);
-        }
-        return token;
-      }
-      throw new Error(
-        `browser bridge: no local auth token found (looked in: ${tried.join(", ")})`,
-      );
-    })().catch((error) => {
-      bridgeTokenPromise = null;
-      throw error;
-    });
-  }
-  return bridgeTokenPromise;
-}
-
-/** Default cap on elements listed by `browser_snapshot`. */
-const DEFAULT_SNAP_MAX = 150;
-
-/**
- * Virtual key codes for the keys a form flow actually needs. The extension
- * forwards `windowsVirtualKeyCode` and `text`, which is what makes Enter submit
- * and Space/character keys fire both keydown and keypress/text events.
- */
-const KEY_MAP = {
-  Enter: { key: "Enter", code: "Enter", vk: 13, text: "\r" },
-  Tab: { key: "Tab", code: "Tab", vk: 9 },
-  Escape: { key: "Escape", code: "Escape", vk: 27 },
-  Backspace: { key: "Backspace", code: "Backspace", vk: 8 },
-  Delete: { key: "Delete", code: "Delete", vk: 46 },
-  ArrowUp: { key: "ArrowUp", code: "ArrowUp", vk: 38 },
-  ArrowDown: { key: "ArrowDown", code: "ArrowDown", vk: 40 },
-  ArrowLeft: { key: "ArrowLeft", code: "ArrowLeft", vk: 37 },
-  ArrowRight: { key: "ArrowRight", code: "ArrowRight", vk: 39 },
-  Home: { key: "Home", code: "Home", vk: 36 },
-  End: { key: "End", code: "End", vk: 35 },
-  PageUp: { key: "PageUp", code: "PageUp", vk: 33 },
-  PageDown: { key: "PageDown", code: "PageDown", vk: 34 },
-  Space: { key: " ", code: "Space", vk: 32, text: " " },
-  " ": { key: " ", code: "Space", vk: 32, text: " " },
-};
-
-const MODIFIER_BITS = {
-  alt: 1,
-  ctrl: 2,
-  control: 2,
-  meta: 4,
-  cmd: 4,
-  command: 4,
-  shift: 8,
-};
-
-/** Convert an array of modifier names into the CDP modifiers bitmask. */
-function resolveModifiers(modifiers) {
-  if (!Array.isArray(modifiers) || !modifiers.length) return 0;
-  let mask = 0;
-  for (const raw of modifiers) {
-    const bit = MODIFIER_BITS[String(raw || "").trim().toLowerCase()];
-    if (!bit) throw new Error(`unknown modifier key: ${raw} (expected alt, ctrl, meta, or shift)`);
-    mask |= bit;
-  }
-  return mask;
-}
-
-/** Resolve a named key to the CDP key/code/vk/text descriptor. */
-function resolveKey(name, modifiers = 0) {
-  const known = KEY_MAP[name];
-  if (known) {
-    const out = { key: known.key, code: known.code, vk: known.vk };
-    if (known.text && !(modifiers & 7)) out.text = known.text;
-    return out;
-  }
-  if (name.length === 1) {
-    const upper = name.toUpperCase();
-    const code = /[A-Z]/.test(upper)
-      ? `Key${upper}`
-      : /[0-9]/.test(name)
-        ? `Digit${name}`
-        : name;
-    const out = { key: name, code, vk: upper.charCodeAt(0) };
-    if (!(modifiers & 7)) out.text = name;
-    return out;
-  }
-  return { key: name, code: name, vk: undefined };
-}
-
-/** Probe /health to distinguish "relay down" from "relay up, extension disconnected". */
-async function probeHealth(endpoint) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 2000);
-  try {
-    const res = await fetch(`${endpoint}/health`, { signal: ctrl.signal });
-    if (!res.ok) return null;
-    return await res.json();
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-/**
- * POST one action to the relay and unwrap its answer.
- */
-async function callBridge(endpoint, action, params, timeoutMs) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    const token = await getBridgeToken();
-    const res = await fetch(`${endpoint}/cmd`, {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
-      body: JSON.stringify({
-        action,
-        params: params ?? {},
-        wait: Math.max(1, Math.round(timeoutMs / 1000) - 2),
-      }),
-      signal: ctrl.signal,
-    });
-    const body = await res.json();
-    if (!body || body.ok !== true) {
-      const msg = (body && body.error) || "unknown error";
-      if (/no response from extension/i.test(msg)) {
-        const health = await probeHealth(endpoint);
-        if (health && health.ok && health.extensionConnected === false) {
-          throw new Error(
-            `browser bridge: relay is running at ${endpoint}, but the Chrome extension is not connected (check chrome://extensions or the extension badge).`,
-          );
-        }
-      }
-      throw new Error(`browser bridge: ${msg}`);
-    }
-    return body.data;
-  } catch (err) {
-    if (err && err.name === "AbortError") {
-      const health = await probeHealth(endpoint);
-      if (health && health.ok && health.extensionConnected === false) {
-        throw new Error(
-          `browser bridge: timed out after ${timeoutMs}ms — relay is running at ${endpoint}, but the Chrome extension is not connected.`,
-        );
-      }
-      throw new Error(
-        `browser bridge: no answer within ${timeoutMs}ms. Is Chrome open with the extension loaded?`,
-      );
-    }
-    const text = String((err && err.message) || err);
-    if (/ECONNREFUSED|fetch failed/i.test(text)) {
-      throw new Error(
-        `browser bridge: cannot reach ${endpoint}. Start the relay first (start-bridge.sh / start-agent-bridge.cmd).`,
-      );
-    }
-    throw err;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-/**
- * Build the tab selector shared by every tab-scoped tool.
- */
-function tabSelector(args) {
-  const out = {};
-  if (args.tabId !== undefined) out.tabId = args.tabId;
-  if (args.match !== undefined) out.match = args.match;
-  if (args.index !== undefined) out.index = args.index;
-  return out;
-}
-
-/** Shared parameters for tab-scoped tools. */
-const TAB_PARAMS = {
-  tabId: {
-    type: "integer",
-    description: "Chrome tab id from browser_tabs. Omit to use the active tab.",
-  },
-  match: {
-    type: "string",
-    description: "Match a tab by title or URL substring when the id is unknown.",
-  },
-};
-
-/**
- * Optional frame targeting.
- */
-const FRAME_PARAMS = {
-  frameId: {
-    type: "string",
-    description: "CDP frame id from browser_frames, for actions inside one iframe.",
-  },
-  frameUrl: {
-    type: "string",
-    description: "Pick the frame whose URL contains this substring. Ignored when frameId is set.",
-  },
-  frameIndex: {
-    type: "integer",
-    description: "Pick a frame by depth-first index from browser_frames (0 is the main frame).",
-  },
-};
-
-/** Copy the frame selector arguments onto a bridge payload. */
-function frameSelector(args) {
-  const out = {};
-  if (args.frameId !== undefined) out.frameId = args.frameId;
-  if (args.frameUrl !== undefined) out.frameUrl = args.frameUrl;
-  if (args.frameIndex !== undefined) out.frameIndex = args.frameIndex;
-  return out;
-}
-
-/**
- * Clip a long string without splitting a surrogate pair.
- */
-function clip(value, max) {
-  const text = String(value ?? "");
-  if (text.length <= max) return { text, truncated: false };
-  let end = max;
-  const code = text.charCodeAt(end - 1);
-  if (code >= 0xd800 && code <= 0xdbff) end -= 1;
-  return { text: text.slice(0, end), truncated: true };
-}
 
 /**
  * Register every browser tool on `ctx.tools`.

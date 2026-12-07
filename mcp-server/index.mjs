@@ -1,21 +1,31 @@
 #!/usr/bin/env node
 /**
  * Zero-dependency MCP (Model Context Protocol) stdio server for DSH Agent Bridge.
- * Connects any MCP-compatible agent to the local relay (127.0.0.1:9231).
+ * Shared transport/token/key helpers live in ../dsh-agent-bridge/lib/core.js.
  */
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import {
+  DEFAULT_SNAP_MAX,
+  DEFAULT_TEXT_MAX,
+  DEFAULT_WAIT_MS,
+  callBridge as coreCallBridge,
+  clip as clipStr,
+  frameSelector as frameSel,
+  probeHealth as coreProbeHealth,
+  resolveKey,
+  resolveModifiers,
+  tabSelector as tabSel,
+} from "../dsh-agent-bridge/lib/core.js";
 
 const SERVER_NAME = "dsh-agent-bridge";
-const SERVER_VERSION = "1.5.0";
+const SERVER_VERSION = "1.6.0";
 const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
-const REPO_ROOT = resolve(dirname(SCRIPT_PATH), "..");
 
 function stableNodeCommand() {
   const exec = process.execPath;
@@ -53,169 +63,8 @@ if (process.argv.includes("--help") || process.argv.includes("-h")) {
 const PORT = process.env.DSH_AGENT_BRIDGE_PORT || "9231";
 const ENDPOINT = (process.env.DSH_AGENT_BRIDGE_ENDPOINT || `http://127.0.0.1:${PORT}`).replace(/\/+$/, "");
 const TIMEOUT_MS = Math.max(5000, Number(process.env.DSH_AGENT_BRIDGE_TIMEOUT_MS) || 60000);
-const DEFAULT_TEXT_MAX = 20000;
-const DEFAULT_WAIT_MS = 15000;
-const DEFAULT_SNAP_MAX = 150;
-
-function tokenCandidates() {
-  const out = [];
-  if (process.env.DSH_AGENT_BRIDGE_TOKEN_FILE) out.push(process.env.DSH_AGENT_BRIDGE_TOKEN_FILE);
-  out.push(join(REPO_ROOT, "bridge-token.txt"));
-  out.push(join(REPO_ROOT, "chrome-cdp", "agent-bridge", "bridge-token.txt"));
-  const configHome = process.env.XDG_CONFIG_HOME || (homedir() ? join(homedir(), ".config") : "");
-  if (configHome) out.push(join(configHome, "dsh-agent-bridge", "bridge-token.txt"));
-  if (process.env.LOCALAPPDATA) {
-    out.push(join(process.env.LOCALAPPDATA, "dsh-agent-bridge", "bridge-token.txt"));
-  }
-  return out;
-}
-
-let tokenPromise;
-async function getBridgeToken() {
-  if (!tokenPromise) {
-    tokenPromise = (async () => {
-      const tried = [];
-      for (const file of tokenCandidates()) {
-        try {
-          const token = (await readFile(file, "utf8")).trim();
-          if (token.length < 40) throw new Error(`local token file is too short: ${file}`);
-          return token;
-        } catch (err) {
-          if (err && err.message && err.message.includes("too short")) throw err;
-          tried.push(file);
-        }
-      }
-      throw new Error(`no local auth token found (looked in: ${tried.join(", ")})`);
-    })().catch((err) => {
-      tokenPromise = null;
-      throw err;
-    });
-  }
-  return tokenPromise;
-}
-
-const KEY_MAP = {
-  Enter: { key: "Enter", code: "Enter", vk: 13, text: "\r" },
-  Tab: { key: "Tab", code: "Tab", vk: 9 },
-  Escape: { key: "Escape", code: "Escape", vk: 27 },
-  Backspace: { key: "Backspace", code: "Backspace", vk: 8 },
-  Delete: { key: "Delete", code: "Delete", vk: 46 },
-  ArrowUp: { key: "ArrowUp", code: "ArrowUp", vk: 38 },
-  ArrowDown: { key: "ArrowDown", code: "ArrowDown", vk: 40 },
-  ArrowLeft: { key: "ArrowLeft", code: "ArrowLeft", vk: 37 },
-  ArrowRight: { key: "ArrowRight", code: "ArrowRight", vk: 39 },
-  Home: { key: "Home", code: "Home", vk: 36 },
-  End: { key: "End", code: "End", vk: 35 },
-  PageUp: { key: "PageUp", code: "PageUp", vk: 33 },
-  PageDown: { key: "PageDown", code: "PageDown", vk: 34 },
-  Space: { key: " ", code: "Space", vk: 32, text: " " },
-  " ": { key: " ", code: "Space", vk: 32, text: " " },
-};
-const MODIFIER_BITS = { alt: 1, ctrl: 2, control: 2, meta: 4, cmd: 4, command: 4, shift: 8 };
-
-function resolveModifiers(modifiers) {
-  if (!Array.isArray(modifiers) || !modifiers.length) return 0;
-  let mask = 0;
-  for (const raw of modifiers) {
-    const bit = MODIFIER_BITS[String(raw || "").trim().toLowerCase()];
-    if (!bit) throw new Error(`unknown modifier key: ${raw}`);
-    mask |= bit;
-  }
-  return mask;
-}
-
-function resolveKey(name, modifiers = 0) {
-  const known = KEY_MAP[name];
-  if (known) {
-    const out = { key: known.key, code: known.code, vk: known.vk };
-    if (known.text && !(modifiers & 7)) out.text = known.text;
-    return out;
-  }
-  if (name.length === 1) {
-    const upper = name.toUpperCase();
-    const code = /[A-Z]/.test(upper) ? `Key${upper}` : /[0-9]/.test(name) ? `Digit${name}` : name;
-    const out = { key: name, code, vk: upper.charCodeAt(0) };
-    if (!(modifiers & 7)) out.text = name;
-    return out;
-  }
-  return { key: name, code: name, vk: undefined };
-}
-
-async function probeHealth() {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 2000);
-  try {
-    const res = await fetch(`${ENDPOINT}/health`, { signal: ctrl.signal });
-    return res.ok ? await res.json() : null;
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function callBridge(action, params, timeoutMs = TIMEOUT_MS) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    const token = await getBridgeToken();
-    const res = await fetch(`${ENDPOINT}/cmd`, {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
-      body: JSON.stringify({
-        action,
-        params: params ?? {},
-        wait: Math.max(1, Math.round(timeoutMs / 1000) - 2),
-      }),
-      signal: ctrl.signal,
-    });
-    const body = await res.json();
-    if (!body || body.ok !== true) {
-      const msg = (body && body.error) || "unknown error";
-      if (/no response from extension/i.test(msg)) {
-        const health = await probeHealth();
-        if (health && health.ok && health.extensionConnected === false) {
-          throw new Error(`relay is running at ${ENDPOINT}, but Chrome extension is not connected.`);
-        }
-      }
-      throw new Error(msg);
-    }
-    return body.data;
-  } catch (err) {
-    if (err && err.name === "AbortError") {
-      const health = await probeHealth();
-      if (health && health.ok && health.extensionConnected === false) {
-        throw new Error(`timed out after ${timeoutMs}ms — relay is running, but Chrome extension is not connected.`);
-      }
-      throw new Error(`no answer within ${timeoutMs}ms. Is Chrome open with the extension loaded?`);
-    }
-    if (/ECONNREFUSED|fetch failed/i.test(String((err && err.message) || err))) {
-      throw new Error(`cannot reach relay at ${ENDPOINT}. Start the relay first.`);
-    }
-    throw err;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-const tabSel = (a) => ({
-  ...(a.tabId !== undefined ? { tabId: a.tabId } : {}),
-  ...(a.match !== undefined ? { match: a.match } : {}),
-  ...(a.index !== undefined ? { index: a.index } : {}),
-});
-const frameSel = (a) => ({
-  ...(a.frameId !== undefined ? { frameId: a.frameId } : {}),
-  ...(a.frameUrl !== undefined ? { frameUrl: a.frameUrl } : {}),
-  ...(a.frameIndex !== undefined ? { frameIndex: a.frameIndex } : {}),
-});
-const clipStr = (value, max) => {
-  const text = String(value ?? "");
-  if (text.length <= max) return { text, truncated: false };
-  let end = max;
-  const code = text.charCodeAt(end - 1);
-  if (code >= 0xd800 && code <= 0xdbff) end -= 1;
-  return { text: text.slice(0, end), truncated: true };
-};
+const probeHealth = () => coreProbeHealth(ENDPOINT);
+const callBridge = (action, params, timeoutMs = TIMEOUT_MS) => coreCallBridge(ENDPOINT, action, params, timeoutMs);
 
 const TAB_PROPS = {
   tabId: { type: "integer", description: "Chrome tab id from browser_tabs. Omit for active tab." },

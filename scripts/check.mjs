@@ -54,9 +54,11 @@ if (pyCmd) {
 
 // 2. JavaScript ESM syntax check
 for (const jsFile of [
+  "dsh-agent-bridge/lib/core.js",
   "dsh-agent-bridge/lib/index.js",
   "chrome-cdp/agent-bridge/extension/background.js",
   "mcp-server/index.mjs",
+  "scripts/cli.mjs",
 ]) {
   if (existsSync(join(ROOT, jsFile))) {
     runCheck(`JS syntax (${jsFile})`, process.execPath, ["--check", jsFile]);
@@ -403,6 +405,36 @@ async function runRelayIntegrationTests() {
         rl.close();
         mcpChild.kill("SIGTERM");
       }
+    }
+
+    // 8. Live CLI integration test (health + ping --json)
+    if (existsSync(join(ROOT, "scripts/cli.mjs"))) {
+      const cliEnv = {
+        ...process.env,
+        DSH_AGENT_BRIDGE_PORT: String(port),
+        DSH_AGENT_BRIDGE_TOKEN_FILE: tokenPath,
+      };
+      const cliHealth = JSON.parse(
+        execFileSync(process.execPath, ["scripts/cli.mjs", "health"], { cwd: ROOT, env: cliEnv, encoding: "utf8" }),
+      );
+      assert.equal(cliHealth.ok, true);
+
+      const cliPingChild = spawn(process.execPath, ["scripts/cli.mjs", "ping", "--json"], { cwd: ROOT, env: cliEnv, stdio: ["ignore", "pipe", "pipe"] });
+      let cliOut = "";
+      cliPingChild.stdout.on("data", (chunk) => { cliOut += String(chunk); });
+      const cliPolled = await (await fetch(`${base}/poll?wait=3`, { headers: auth })).json();
+      assert.equal(cliPolled.action, "ping");
+      await fetch(`${base}/result`, {
+        method: "POST",
+        headers: { ...auth, "Content-Type": "application/json" },
+        body: JSON.stringify({ id: cliPolled.id, ok: true, data: { pong: true, at: Date.now() } }),
+      });
+      await new Promise((resolveExit, rejectExit) => {
+        cliPingChild.on("exit", (code) => (code === 0 ? resolveExit() : rejectExit(new Error(`CLI ping exited ${code}`))));
+      });
+      const cliPingJson = JSON.parse(cliOut);
+      assert.equal(cliPingJson.pong, true);
+      console.log("OK   CLI integration tests (health, ping --json round-trip)");
     }
   } catch (err) {
     errors.push(`FAIL Relay integration tests:\n${err.stack || err.message || err}`);

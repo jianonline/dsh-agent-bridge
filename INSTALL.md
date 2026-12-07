@@ -1,6 +1,6 @@
 # DSH Agent Bridge — 安装与使用说明
 
-版本：DSH bundle `1.5.0` / Chrome extension `1.9.0` / relay `1.5.0`
+版本：DSH bundle `1.6.0` / Chrome extension `1.10.0` / relay `1.6.0`
 
 本仓库保存完整的 DSH Agent Bridge：DSH 工具插件、本地 command relay、Chrome MV3 扩展与启动/安装脚本。
 仓库是私有的，**鉴权 token 不入库**——每台机器安装时自行生成。
@@ -171,6 +171,19 @@ node mcp-server/index.mjs --print-config
 ```
 
 将输出的 `mcpServers` 配置粘贴到对应客户端的 MCP 配置文件即可使用（共享同一个本地 relay 与 Chrome 扩展登录态）。
+
+### 轻量 CLI（终端调试 / Shell 类 Agent）
+
+```bash
+node scripts/cli.mjs ping
+node scripts/cli.mjs tabs --json
+node scripts/cli.mjs snapshot --filter "登录"
+node scripts/cli.mjs click 12
+node scripts/cli.mjs shot --full --format jpeg --quality 80
+node scripts/cli.mjs call cookies '{"filter":"github.com"}'
+```
+
+DSH 插件、MCP Server 与 CLI 均复用同一个共享核心 `dsh-agent-bridge/lib/core.js`。
 
 ---
 

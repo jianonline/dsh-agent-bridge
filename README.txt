@@ -1,5 +1,5 @@
-DSH Agent Bridge 1.5.0 / Chrome extension 1.9.0 / relay 1.5.0
-=============================================================
+DSH Agent Bridge 1.6.0 / Chrome extension 1.10.0 / relay 1.6.0
+==============================================================
 
 A local-only bridge that lets a DSH agent drive tabs in your own Chrome, using
 chrome.debugger (CDP) inside a Chrome MV3 extension plus a loopback relay.
@@ -9,8 +9,9 @@ Layout
   manifest.json ................ compatibility alias (root-unpacked loading)
   chrome-cdp/agent-bridge/ ..... relay server.py, token, unpacked extension
     extension/ ................. canonical extension folder for chrome://extensions
-  dsh-agent-bridge/ ............ DSH bundle: package.json, patch, 32 browser_* tools
+  dsh-agent-bridge/ ............ DSH bundle (lib/core.js shared core + 32 browser_* tools)
   mcp-server/index.mjs ......... zero-dependency MCP stdio server (Claude Code/Cursor/Codex/Gemini CLI)
+  scripts/cli.mjs .............. zero-dependency CLI wrapper for terminal debugging & shell agents
   install/install-windows.ps1 .. one-click installer/upgrader (Windows 10/11/Server)
   install/install-unix.sh ...... one-click installer/upgrader (macOS + Linux)
   start-agent-bridge.cmd ....... Windows relay launcher (idempotent)

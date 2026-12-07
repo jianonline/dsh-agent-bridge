@@ -3,6 +3,16 @@
 本文件记录 **dsh-agent-bridge** 的所有重要变更。  
 English changelog: [CHANGELOG.md](CHANGELOG.md)
 
+## [1.6.0] - 2026-12-06
+
+### 新增（Added）
+- **共享核心模块（`dsh-agent-bridge/lib/core.js`）**：将与宿主框架无关的 token 查找、`callBridge`、`probeHealth`、`KEY_MAP`/`resolveKey`/`resolveModifiers`、`tabSelector`/`frameSelector`、`clip`、`normalizeBatchSteps` 与截图保存逻辑统一抽离至 `dsh-agent-bridge/lib/core.js`（位于 bundle 内部，保证 DSH 拷贝部署时 100% 自包含），供 DSH 插件、MCP Server 与 CLI 三端共用。
+- **零依赖轻量 CLI（`scripts/cli.mjs`）**：新增命令行入口，支持 `health`、`ping`、`tabs`、`snapshot`、`text`、`goto`、`open`、`history`、`click`、`type`、`key`、`shot`、`eval` 及通用 `call <action> [jsonParams]`（全命令支持 `--json` 输出），便于终端日常排障与具备 Shell 能力的 Agent 直接调用。
+- **端到端 CLI 集成测试（`scripts/check.mjs`）**：新增 `core.js` 与 `cli.mjs` 语法校验，以及针对实时 `server.py` 的 `cli.mjs health` 与 `ping --json` 往返测试。
+
+### 变更（Changed）
+- 重构 `dsh-agent-bridge/lib/index.js` 与 `mcp-server/index.mjs` 复用 `core.js`，消除了约 450 行重复客户端代码。
+
 ## [1.5.0] - 2026-12-06
 
 ### 修复（Fixed）
