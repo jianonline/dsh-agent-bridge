@@ -16,7 +16,7 @@ import {
   saveScreenshot,
 } from "../dsh-agent-bridge/lib/core.js";
 
-const CLI_VERSION = "1.7.0";
+const CLI_VERSION = "1.8.0";
 const PORT = process.env.DSH_AGENT_BRIDGE_PORT || "9231";
 const ENDPOINT = (process.env.DSH_AGENT_BRIDGE_ENDPOINT || `http://127.0.0.1:${PORT}`).replace(/\/+$/, "");
 const TIMEOUT_MS = Math.max(5000, Number(process.env.DSH_AGENT_BRIDGE_TIMEOUT_MS) || 60000);

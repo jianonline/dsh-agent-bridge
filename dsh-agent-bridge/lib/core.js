@@ -157,7 +157,15 @@ export async function callBridge(endpoint, action, params, timeoutMs = 60000, pk
       }),
       signal: ctrl.signal,
     });
-    const body = await res.json();
+    const rawText = await res.text();
+    let body;
+    try {
+      body = rawText ? JSON.parse(rawText) : null;
+    } catch {
+      throw new Error(
+        `browser bridge: relay returned non-JSON response (HTTP ${res.status}): ${rawText.slice(0, 120)}`,
+      );
+    }
     if (!body || body.ok !== true) {
       const msg = (body && body.error) || "unknown error";
       if (/no response from extension/i.test(msg)) {

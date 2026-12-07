@@ -23,7 +23,7 @@ import {
 } from "../dsh-agent-bridge/lib/core.js";
 
 const SERVER_NAME = "dsh-agent-bridge";
-const SERVER_VERSION = "1.7.0";
+const SERVER_VERSION = "1.8.0";
 const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 

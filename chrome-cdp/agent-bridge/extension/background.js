@@ -768,9 +768,21 @@ async function execute(cmd) {
             const rootNode = e.getRootNode && e.getRootNode();
             const labelledBy = (e.getAttribute("aria-labelledby") || "").split(" ").filter(Boolean).map((id) => (rootNode && rootNode.getElementById ? rootNode.getElementById(id) : null) || document.getElementById(id)).filter(Boolean).map((n) => n.innerText || n.textContent || "").join(" ");
             const labels = e.labels ? Array.from(e.labels).map((n) => n.innerText || n.textContent || "").join(" ") : "";
+            const clean = (v) => String(v || "").replace(/\\s+/g, " ").trim();
             const inputBtnValue = (tag === "input" && (e.type === "submit" || e.type === "button" || e.type === "reset")) ? e.value : "";
-            const childImgAlt = (!e.innerText && e.querySelector) ? (e.querySelector("img[alt]")?.getAttribute("alt") || "") : "";
-            const name = String(e.getAttribute("aria-label") || labelledBy || labels || e.innerText || e.textContent || inputBtnValue || childImgAlt || e.getAttribute("placeholder") || e.title || e.getAttribute("alt") || "").replace(/\s+/g, " ").trim().slice(0, 200);
+            const childImgAlt = e.querySelector ? (e.querySelector("img[alt]")?.getAttribute("alt") || "") : "";
+            const name = (
+              clean(e.getAttribute("aria-label")) ||
+              clean(labelledBy) ||
+              clean(labels) ||
+              clean(e.innerText) ||
+              clean(e.textContent) ||
+              clean(inputBtnValue) ||
+              clean(childImgAlt) ||
+              clean(e.getAttribute("placeholder")) ||
+              clean(e.title) ||
+              clean(e.getAttribute("alt"))
+            ).slice(0, 200);
             const out = { ref, kind, name };
             if (e.type !== "password" && e.type !== "checkbox" && e.type !== "radio" && "value" in e && e.value !== "") out.value = String(e.value).slice(0, 500);
             if (e.href) out.href = e.href;
@@ -1547,6 +1559,10 @@ async function execute(cmd) {
           const params = { ...sub };
           delete params.action;
           const data = await execute({ action: act, params });
+          if (act === "waitFor" && data && data.met === false) {
+            const errNote = data.lastError ? ` (last error: ${data.lastError})` : "";
+            throw new Error(`wait_for timed out after ${data.waitedMs}ms${errNote}`);
+          }
           done += 1;
           results.push({ ok: true, summary, data });
         } catch (err) {

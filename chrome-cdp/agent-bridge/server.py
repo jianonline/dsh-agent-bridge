@@ -20,7 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 PORT = int(os.environ.get("DSH_AGENT_BRIDGE_PORT") or "9231")
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 MAX_BODY_BYTES = 32 * 1024 * 1024  # 32 MB for base64 screenshots/uploads
 MAX_PENDING_COMMANDS = 256
 EXTENSION_ONLINE_WINDOW_SECS = 30.0
@@ -133,7 +133,10 @@ class Handler(BaseHTTPRequestHandler):
         if n > MAX_BODY_BYTES:
             raise ValueError(f"request body too large ({n} > {MAX_BODY_BYTES})")
         raw = self.rfile.read(n) if n else b"{}"
-        return json.loads(raw or b"{}")
+        data = json.loads(raw or b"{}")
+        if not isinstance(data, dict):
+            raise ValueError("request body must be a JSON object")
+        return data
 
     def _authorized(self, path):
         header = self.headers.get("Authorization", "")

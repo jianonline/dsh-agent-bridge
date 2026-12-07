@@ -190,6 +190,25 @@ function verifyObjectSchemas(relPath) {
 
 verifyObjectSchemas("dsh-agent-bridge/lib/index.js");
 
+// 5b. Guard against unescaped /\s+/ inside template-literal page scripts in background.js
+{
+  const bgSrc = readFileSync(join(ROOT, "chrome-cdp/agent-bridge/extension/background.js"), "utf8");
+  if (/\.replace\(\/\\s\+/.test(bgSrc)) {
+    errors.push("FAIL Template-regex check (background.js): found unescaped /\\s+/ inside template literal (must be /\\\\s+/)");
+  } else {
+    console.log("OK   Template-regex check (background.js)");
+  }
+}
+
+// 5c. Verify Windows installer & uninstaller scripts exist
+for (const psFile of ["install/install-windows.ps1", "install/uninstall-windows.ps1"]) {
+  if (!existsSync(join(ROOT, psFile))) {
+    errors.push(`FAIL Missing Windows script (${psFile})`);
+  } else {
+    console.log(`OK   Windows script present (${psFile})`);
+  }
+}
+
 // 6. Live relay integration tests
 function getFreePort() {
   return new Promise((resolvePort, reject) => {
@@ -246,9 +265,15 @@ async function runRelayIntegrationTests() {
     assert.equal(h1.ok, true);
     assert.equal(h1.extensionConnected, false);
 
-    // 6b. Unauthorized /poll returns 401
+    // 6b. Unauthorized /poll returns 401; non-object JSON body on /cmd returns 400
     const unauth = await fetch(`${base}/poll?wait=0.2`);
     assert.equal(unauth.status, 401);
+    const badBody = await fetch(`${base}/cmd`, {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "application/json" },
+      body: "[]",
+    });
+    assert.equal(badBody.status, 400);
 
     // 6c. /poll and /result clamp invalid/out-of-range wait safely & track activePolls / extensionConnected
     const clampedResult = await (await fetch(`${base}/result?id=missing&wait=-5`, { headers: auth })).json();

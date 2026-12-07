@@ -3,6 +3,20 @@
 All notable changes to **dsh-agent-bridge** are documented in this file.  
 中文更新日志请见 [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)。
 
+## [1.8.0] - 2026-12-06
+
+### Fixed
+- **Critical template-literal regex bug & whitespace-only fallback in `browser_snapshot` (`background.js`)**: Fixed `.replace(/\s+/g, " ")` inside the evaluated template literal (which JS parsed as `/s+/g`, stripping lowercase `s` from element names!) to properly double-escaped `/\\s+/g`, and applied `clean()` per candidate so whitespace-only `innerText`/`textContent` properly falls through to `inputBtnValue`, `img[alt]`, `placeholder`, `title`, and `alt`.
+- **`browser_batch` `wait_for` timeout now halts the batch (`background.js`)**: Previously a timed-out `wait_for` step (`met: false`) was recorded as `ok: true` and subsequent steps kept executing; it now throws with the timeout duration and `lastError` so the batch stops cleanly.
+- **Non-object JSON body validation in relay (`server.py`)**: Validated that decoded JSON payloads on `/cmd` and `/result` are JSON objects (`dict`), returning HTTP `400` instead of an unhandled `500` on arrays/primitives.
+- **Graceful non-JSON relay response handling (`dsh-agent-bridge/lib/core.js`)**: `callBridge` now reports HTTP status and body snippet if port 9231 responds with non-JSON instead of throwing a raw `SyntaxError`.
+
+### Added
+- **Windows one-click uninstaller (`install/uninstall-windows.ps1`) & installer parity (`install/install-windows.ps1`, `start-bridge.cmd`)**:
+  - Added standalone `install/uninstall-windows.ps1` (supports `-Dest`, `-KeepFiles`, `-KeepToken`, and `DSH_AGENT_BRIDGE_PORT`) that safely stops verified `server.py` relay processes, removes the Startup `agent-bridge.vbs` entry, deletes `%LOCALAPPDATA%\dsh-agent-bridge`, and removes the installed directory (with a safety guard preventing accidental deletion of a `.git` source checkout).
+  - Upgraded `install/install-windows.ps1` with `-Uninstall`, `-Status`, `-McpConfig`, `-Preset full|core`, `DSH_AGENT_BRIDGE_PORT`/`DSH_AGENT_BRIDGE_PYTHON` support, and `__pycache__`/`deployment.txt` robocopy exclusions.
+- **Regression guards in `scripts/check.mjs`**: Added static check blocking unescaped `/\s+/` inside `background.js` template literals, presence check for `install/uninstall-windows.ps1`, and live HTTP `400` assertion for non-object JSON payloads on `POST /cmd`.
+
 ## [1.7.0] - 2026-12-06
 
 ### Fixed

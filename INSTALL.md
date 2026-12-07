@@ -1,6 +1,6 @@
 # DSH Agent Bridge — 安装与使用说明
 
-版本：DSH bundle `1.7.0` / Chrome extension `1.11.0` / relay `1.7.0`
+版本：DSH bundle `1.8.0` / Chrome extension `1.12.0` / relay `1.8.0`
 
 本仓库保存完整的 DSH Agent Bridge：DSH 工具插件、本地 command relay、Chrome MV3 扩展与启动/安装脚本。
 仓库是私有的，**鉴权 token 不入库**——每台机器安装时自行生成。
@@ -43,10 +43,12 @@ powershell -ExecutionPolicy Bypass -File install\install-windows.ps1
 默认装到 `%LOCALAPPDATA%\DSH-Agent-Bridge`，自启写 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\agent-bridge.vbs`，并同步 token 至 `%LOCALAPPDATA%\dsh-agent-bridge\bridge-token.txt`。
 
 ```powershell
-# 指定目录 / 不注册自启 / 先不启动
+# 指定目录 / 查看状态 / 输出 MCP 配置 / 一键卸载
 powershell -ExecutionPolicy Bypass -File install\install-windows.ps1 -Dest "D:\Tools\DSH-Agent-Bridge"
-powershell -ExecutionPolicy Bypass -File install\install-windows.ps1 -NoAutostart
-powershell -ExecutionPolicy Bypass -File install\install-windows.ps1 -NoStart
+powershell -ExecutionPolicy Bypass -File install\install-windows.ps1 -Status
+powershell -ExecutionPolicy Bypass -File install\install-windows.ps1 -McpConfig -Preset core
+powershell -ExecutionPolicy Bypass -File install\uninstall-windows.ps1
+# 也支持 install\install-windows.ps1 -Uninstall（可选 -KeepFiles / -KeepToken）
 ```
 
 ### Linux
@@ -192,7 +194,7 @@ DSH 插件、MCP Server 与 CLI 均复用同一个共享核心 `dsh-agent-bridge
 ## 卸载
 
 - **macOS / Linux**：直接运行 `./install/install-unix.sh --uninstall`，再在 `chrome://extensions` 移除扩展并从 DSH profile 移除 bundle。
-- **Windows**：结束监听 `127.0.0.1:9231` 的 `pythonw.exe` 进程，删除 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\agent-bridge.vbs` 与安装目录，并在 `chrome://extensions` 移除扩展。
+- **Windows**：直接运行 `powershell -ExecutionPolicy Bypass -File install\uninstall-windows.ps1`（或 `install\install-windows.ps1 -Uninstall`），会自动停止中继、移除开机自启、清理 token 与安装目录（保护源码目录不被误删）；最后在 `chrome://extensions` 移除扩展即可。
 
 ---
 

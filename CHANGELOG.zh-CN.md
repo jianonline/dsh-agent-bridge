@@ -3,6 +3,20 @@
 本文件记录 **dsh-agent-bridge** 的所有重要变更。  
 English changelog: [CHANGELOG.md](CHANGELOG.md)
 
+## [1.8.0] - 2026-12-06
+
+### 修复（Fixed）
+- **修复 `browser_snapshot` 模板字符串正则转义严重 Bug 及纯空白回退失效（`background.js`）**：`v1.7.0` 中模板字符串内的 `.replace(/\s+/g, " ")` 未做双重转义，实际在页面中变成了 `.replace(/s+/g, " ")`（会误删元素名里的小写 `s`）；现已修复为 `/\\s+/g`，并改为逐项 `clean()` 判断，彻底解决含换行空白的图标按钮无法回退到 `img[alt]` / `placeholder` / `title` 的问题。
+- **修复 `browser_batch` 中 `wait_for` 超时未中断后续步骤（`background.js`）**：此前 `wait_for` 返回 `met: false` 仍会被标记为 `ok: true` 并继续执行后续点击/输入；现改为立即抛错（附带超时时间与 `lastError`）并安全终止批处理。
+- **修复中继非对象 JSON 请求体导致 500（`server.py`）**：在 `_body()` 中校验 `/cmd`、`/result` 请求体必须为 JSON 对象（`dict`），数组或原始值统一返回 `400`。
+- **增强 `callBridge` 非 JSON 响应错误提示（`dsh-agent-bridge/lib/core.js`）**：当端口被其他服务占用返回 HTML/纯文本时，明确提示 HTTP 状态码与响应片段，避免抛出晦涩的 `SyntaxError`。
+
+### 新增（Added）
+- **Windows 一键卸载脚本（`install/uninstall-windows.ps1`）与安装脚本能力对齐（`install/install-windows.ps1`, `start-bridge.cmd`）**：
+  - 新增独立一键卸载脚本 `install/uninstall-windows.ps1`（支持 `-Dest`、`-KeepFiles`、`-KeepToken` 及 `DSH_AGENT_BRIDGE_PORT`）：安全停止已校验的 `server.py` 进程、移除开机自启 `agent-bridge.vbs`、清理 `%LOCALAPPDATA%\dsh-agent-bridge` token 目录并删除安装目录（内置 `.git` 源码仓库保护，绝不误删源码目录）。
+  - 升级 `install/install-windows.ps1` 补齐与 macOS/Linux 一致的 `-Uninstall`、`-Status`、`-McpConfig`、`-Preset full|core` 及 `DSH_AGENT_BRIDGE_PORT`/`DSH_AGENT_BRIDGE_PYTHON` 支持，并在 `robocopy` 中排除 `__pycache__` 与 `deployment.txt`。
+- **新增自动化回归防护（`scripts/check.mjs`）**：新增 `background.js` 模板字符串未转义 `/\s+/` 静态扫描、Windows 卸载脚本存在性校验，以及 `POST /cmd` 非对象 JSON 返回 `400` 的实时测试。
+
 ## [1.7.0] - 2026-12-06
 
 ### 修复（Fixed）
