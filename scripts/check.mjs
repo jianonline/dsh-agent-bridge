@@ -15,6 +15,7 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -55,8 +56,11 @@ if (pyCmd) {
 for (const jsFile of [
   "dsh-agent-bridge/lib/index.js",
   "chrome-cdp/agent-bridge/extension/background.js",
+  "mcp-server/index.mjs",
 ]) {
-  runCheck(`JS syntax (${jsFile})`, process.execPath, ["--check", jsFile]);
+  if (existsSync(join(ROOT, jsFile))) {
+    runCheck(`JS syntax (${jsFile})`, process.execPath, ["--check", jsFile]);
+  }
 }
 
 // 3. JSON files check
@@ -328,6 +332,72 @@ async function runRelayIntegrationTests() {
     assert.ok(h3.stats.expired >= 1, "expired stat should increment");
 
     console.log("OK   Relay integration tests (auth, health, round-trip, concurrent, orphan-eviction)");
+
+    // 7. Live MCP stdio server end-to-end integration test
+    if (existsSync(join(ROOT, "mcp-server/index.mjs"))) {
+      const mcpChild = spawn(process.execPath, ["mcp-server/index.mjs"], {
+        cwd: ROOT,
+        env: {
+          ...process.env,
+          DSH_AGENT_BRIDGE_PORT: String(port),
+          DSH_AGENT_BRIDGE_TOKEN_FILE: tokenPath,
+        },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      const rl = createInterface({ input: mcpChild.stdout });
+      const pendingRpc = new Map();
+      rl.on("line", (line) => {
+        const msg = JSON.parse(line);
+        if (msg.id != null && pendingRpc.has(msg.id)) {
+          pendingRpc.get(msg.id)(msg);
+          pendingRpc.delete(msg.id);
+        }
+      });
+      const rpc = (id, method, params) =>
+        new Promise((resolveRpc, rejectRpc) => {
+          const t = setTimeout(() => rejectRpc(new Error(`MCP RPC timeout: ${method}`)), 5000);
+          pendingRpc.set(id, (msg) => {
+            clearTimeout(t);
+            resolveRpc(msg);
+          });
+          mcpChild.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+        });
+      try {
+        const initRes = await rpc(1, "initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "check", version: "1.0" } });
+        assert.equal(initRes.result.serverInfo.name, "dsh-agent-bridge");
+        assert.ok(initRes.result.capabilities.tools);
+
+        mcpChild.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+
+        const listRes = await rpc(2, "tools/list", {});
+        assert.equal(listRes.result.tools.length, 32, "MCP server should expose all 32 browser_* tools");
+        for (const tool of listRes.result.tools) {
+          assert.equal(tool.inputSchema.type, "object");
+        }
+
+        // Call browser_ping via MCP while mock-answering relay /poll -> /result
+        const mcpPingPromise = rpc(3, "tools/call", { name: "browser_ping", arguments: {} });
+        const mcpPolled = await (await fetch(`${base}/poll?wait=3`, { headers: auth })).json();
+        assert.equal(mcpPolled.action, "ping");
+        await fetch(`${base}/result`, {
+          method: "POST",
+          headers: { ...auth, "Content-Type": "application/json" },
+          body: JSON.stringify({ id: mcpPolled.id, ok: true, data: { pong: true, at: Date.now() } }),
+        });
+        const mcpPingRes = await mcpPingPromise;
+        assert.ok(!mcpPingRes.result.isError);
+        assert.match(mcpPingRes.result.content[0].text, /pong: true/);
+
+        // Unknown tool returns JSON-RPC invalid params (-32602)
+        const badToolRes = await rpc(4, "tools/call", { name: "browser_nonexistent", arguments: {} });
+        assert.equal(badToolRes.error.code, -32602);
+
+        console.log("OK   MCP stdio integration tests (initialize, 32 tools/list, browser_ping round-trip, error handling)");
+      } finally {
+        rl.close();
+        mcpChild.kill("SIGTERM");
+      }
+    }
   } catch (err) {
     errors.push(`FAIL Relay integration tests:\n${err.stack || err.message || err}`);
   } finally {

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "DSH Agent Bridge",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "description": "Local-only bridge that lets the DSH agent drive tabs in this browser via the debugger API.",
   "permissions": ["debugger", "tabs", "alarms"],
   "host_permissions": ["http://127.0.0.1:9231/*"],

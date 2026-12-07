@@ -6,6 +6,7 @@
 #   ./install/install-unix.sh --dsh-profile default  # also register bundle in a DSH profile
 #   ./install/install-unix.sh --open-ext             # macOS: reveal extension folder in Finder
 #   ./install/install-unix.sh --status               # show relay, extension & autostart status
+#   ./install/install-unix.sh --mcp-config           # print mcpServers JSON for Claude Code/Cursor/Codex/Gemini CLI
 #   ./install/install-unix.sh --uninstall            # stop relay and remove login autostart
 #   ./install/install-unix.sh --no-autostart         # do not register a login item
 #   ./install/install-unix.sh --no-start             # do not start the relay now
@@ -33,10 +34,11 @@ while [ $# -gt 0 ]; do
       ;;
     --open-ext) OPEN_EXT=1; shift ;;
     --status) MODE="status"; shift ;;
+    --mcp-config) MODE="mcp-config"; shift ;;
     --uninstall) MODE="uninstall"; shift ;;
     --no-autostart) AUTOSTART=0; shift ;;
     --no-start) START=0; shift ;;
-    -h|--help) sed -n '2,12p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    -h|--help) sed -n '2,13p' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -164,6 +166,18 @@ PYEOF
   exit 0
 fi
 
+if [ "$MODE" = "mcp-config" ]; then
+  MCP_SCRIPT="$DEST_ROOT/mcp-server/index.mjs"
+  [ -f "$MCP_SCRIPT" ] || die "mcp-server/index.mjs not found under $DEST_ROOT"
+  NODE_BIN="$(command -v node 2>/dev/null || echo /opt/homebrew/bin/node)"
+  if [ -x "$NODE_BIN" ]; then
+    "$NODE_BIN" "$MCP_SCRIPT" --print-config
+  else
+    printf '{\n  "mcpServers": {\n    "agent-bridge": {\n      "command": "node",\n      "args": ["%s"]\n    }\n  }\n}\n' "$MCP_SCRIPT"
+  fi
+  exit 0
+fi
+
 if [ "$MODE" = "uninstall" ]; then
   if [ "$OS_NAME" = "Darwin" ]; then
     launchctl bootout "gui/$(id -u)/com.dsh.agent-bridge" >/dev/null 2>&1 || launchctl unload "$PLIST" >/dev/null 2>&1 || true
@@ -202,7 +216,7 @@ if [ "$DEST_ROOT" != "$SRC_ROOT" ]; then
   say "installed into: $DEST_ROOT"
 fi
 
-chmod +x "$DEST_ROOT/start-bridge.sh" "$DEST_ROOT/install/install-unix.sh" 2>/dev/null || true
+chmod +x "$DEST_ROOT/start-bridge.sh" "$DEST_ROOT/install/install-unix.sh" "$DEST_ROOT/mcp-server/index.mjs" 2>/dev/null || true
 
 RELAY_DIR="$DEST_ROOT/chrome-cdp/agent-bridge"
 EXT_DIR="$RELAY_DIR/extension"

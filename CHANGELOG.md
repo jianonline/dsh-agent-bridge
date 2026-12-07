@@ -2,6 +2,13 @@
 
 All notable changes to **dsh-agent-bridge** are documented in this file.
 
+## [1.4.0] - 2026-12-06
+
+### Added
+- **Universal zero-dependency MCP stdio server (`mcp-server/index.mjs`)**: Exposes all 32 `browser_*` tools over standard Model Context Protocol JSON-RPC 2.0 (`initialize`, `ping`, `tools/list`, `tools/call`), enabling Claude Code, Cursor, Windsurf, Codex CLI, Gemini CLI, Cline, Zed, and other MCP-compatible agents to drive the same real Chrome extension and loopback relay without `npm install`. Includes `--print-config`, `--version`, and `--help`.
+- **Installer `--mcp-config` helper (`install/install-unix.sh`)**: Prints ready-to-paste `mcpServers` JSON config with resolved absolute paths and marks `mcp-server/index.mjs` executable during install.
+- **End-to-end MCP integration tests (`scripts/check.mjs`)**: Added syntax check and live stdio JSON-RPC integration tests verifying `initialize`, `tools/list` (32 tools + valid JSON Schemas), `tools/call` (`browser_ping` round-trip through live `server.py`), and unknown-tool error handling (`-32602`).
+
 ## [1.3.0] - 2026-12-06
 
 ### Fixed

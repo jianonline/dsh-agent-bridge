@@ -1,6 +1,6 @@
 # DSH Agent Bridge — 安装与使用说明
 
-版本：DSH bundle `1.3.0` / Chrome extension `1.7.0` / relay `1.3.0`
+版本：DSH bundle `1.4.0` / Chrome extension `1.8.0` / relay `1.4.0`
 
 本仓库保存完整的 DSH Agent Bridge：DSH 工具插件、本地 command relay、Chrome MV3 扩展与启动/安装脚本。
 仓库是私有的，**鉴权 token 不入库**——每台机器安装时自行生成。
@@ -155,6 +155,22 @@ relay 与 DSH 插件都会按下列顺序找第一个可读的 `bridge-token.txt
 | 维护 | `browser_ping`（relay 与扩展端到端连通性及 RTT 自检） `browser_detach` |
 
 `browser_close` 需要 `confirm: true`；`browser_snapshot` 的 `text: true` 会附标题、标签与表头上下文；支持 DOM 操作与定位的工具（`snapshot`、`text`、`html`、`wait_for`、`click`、`type`、`select_option`、`check`、`hover`、`context_click`、`upload`、`drag`、`eval`、`batch`）均支持 `frameId`/`frameUrl`/`frameIndex` 深入操作跨域 iframe。
+
+---
+
+## 接入其他 Agent（通用 MCP stdio 服务）
+
+仓库内置零依赖 MCP 服务 `mcp-server/index.mjs`（仅使用 Node.js 内置模块，无需 `npm install`），可将全部 32 个 `browser_*` 工具直接暴露给 Claude Code、Cursor、Windsurf、Codex CLI、Gemini CLI、Cline、Zed、OpenCode 等任意支持 MCP 的 Agent。
+
+一键生成带本机绝对路径的 MCP 配置：
+
+```bash
+node mcp-server/index.mjs --print-config
+# 或
+./install/install-unix.sh --mcp-config
+```
+
+将输出的 `mcpServers` 配置粘贴到对应客户端的 MCP 配置文件即可使用（共享同一个本地 relay 与 Chrome 扩展登录态）。
 
 ---
 

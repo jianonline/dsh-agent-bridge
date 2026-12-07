@@ -20,7 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 PORT = int(os.environ.get("DSH_AGENT_BRIDGE_PORT") or "9231")
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 MAX_BODY_BYTES = 32 * 1024 * 1024  # 32 MB for base64 screenshots/uploads
 MAX_PENDING_COMMANDS = 256
 EXTENSION_ONLINE_WINDOW_SECS = 30.0
