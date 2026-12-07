@@ -1,6 +1,20 @@
 # Changelog
 
-All notable changes to **dsh-agent-bridge** are documented in this file.
+All notable changes to **dsh-agent-bridge** are documented in this file.  
+中文更新日志请见 [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)。
+
+## [1.5.0] - 2026-12-06
+
+### Fixed
+- **Stable Node.js binary path in MCP config (`mcp-server/index.mjs`)**: `--print-config` and `install-unix.sh --mcp-config` now resolve Homebrew symlinks (`/opt/homebrew/bin/node` or `/usr/local/bin/node`) instead of emitting versioned `/Cellar/node/X.Y.Z/bin/node` paths that break after `brew upgrade node`.
+- **Submit/button `<input>` naming & value filtering in `browser_snapshot` (`background.js`)**: Fallback to `e.value` for `<input type="submit|button|reset">` when `innerText`/`aria-label` are empty, and include `n.value` in `filter` matching.
+- **Removed misleading `value="on"` noise on checkboxes/radios (`background.js`)**: `browser_snapshot` no longer emits `value="on"` for `<input type="checkbox">` or `<input type="radio">`.
+- **Whitespace normalization in `browser_select_option` (`background.js`)**: Collapses internal newlines and repeated spaces when matching `<option>` visible labels.
+- **Graceful MCP stdout disconnect (`mcp-server/index.mjs`)**: Added `EPIPE` error guard on `process.stdout`.
+
+### Added
+- **Inline MCP image responses for `browser_shot` (`mcp-server/index.mjs`)**: Returns an MCP `{ type: "image", data, mimeType }` content block alongside the saved file path (when `inlineImage !== false` and <= 4 MB), allowing MCP agents to view screenshots in one step.
+- **Complete bilingual documentation**: Added `README.md`, `CHANGELOG.zh-CN.md`, and `RELEASE_NOTES.md`, plus automated `--print-config` validation in `scripts/check.mjs`.
 
 ## [1.4.0] - 2026-12-06
 

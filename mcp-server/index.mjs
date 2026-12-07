@@ -4,6 +4,7 @@
  * Connects any MCP-compatible agent to the local relay (127.0.0.1:9231).
  */
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -11,10 +12,21 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
 const SERVER_NAME = "dsh-agent-bridge";
-const SERVER_VERSION = "1.4.0";
+const SERVER_VERSION = "1.5.0";
 const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const REPO_ROOT = resolve(dirname(SCRIPT_PATH), "..");
+
+function stableNodeCommand() {
+  const exec = process.execPath;
+  if (exec.includes("/Cellar/node/")) {
+    for (const stable of ["/opt/homebrew/bin/node", "/usr/local/bin/node"]) {
+      if (existsSync(stable)) return stable;
+    }
+    return "node";
+  }
+  return exec;
+}
 
 if (process.argv.includes("--version") || process.argv.includes("-v")) {
   process.stdout.write(`${SERVER_NAME} MCP server ${SERVER_VERSION}\n`);
@@ -23,7 +35,7 @@ if (process.argv.includes("--version") || process.argv.includes("-v")) {
 if (process.argv.includes("--print-config")) {
   process.stdout.write(
     JSON.stringify(
-      { mcpServers: { "agent-bridge": { command: process.execPath, args: [SCRIPT_PATH] } } },
+      { mcpServers: { "agent-bridge": { command: stableNodeCommand(), args: [SCRIPT_PATH] } } },
       null,
       2,
     ) + "\n",
@@ -377,12 +389,14 @@ const TOOLS = [
       format: { type: "string" },
       quality: { type: "integer" },
       path: { type: "string" },
+      inlineImage: { type: "boolean", description: "Return inline MCP image content block when <= 4MB (default true)." },
       clip: objSchema({ x: { type: "number" }, y: { type: "number" }, width: { type: "number" }, height: { type: "number" }, selector: { type: "string" }, scale: { type: "number" } }),
     }),
     run: async (a) => {
       const rawFmt = String(a.format || "png").toLowerCase();
       const format = rawFmt === "jpg" ? "jpeg" : (rawFmt === "jpeg" || rawFmt === "webp" ? rawFmt : "png");
       const ext = format === "jpeg" ? "jpg" : format;
+      const mimeType = format === "jpeg" ? "image/jpeg" : format === "webp" ? "image/webp" : "image/png";
       const params = { ...tabSel(a), full: a.full === true, format };
       if (format !== "png" && Number.isFinite(a.quality)) params.quality = a.quality;
       if (a.clip && typeof a.clip === "object") params.clip = a.clip;
@@ -390,9 +404,15 @@ const TOOLS = [
       const dir = a.path ? resolve(a.path) : join(process.cwd(), ".agent-bridge");
       await mkdir(dir, { recursive: true });
       const file = join(dir, `shot-${Date.now()}-${randomUUID().slice(0, 8)}.${ext}`);
-      const bytes = Buffer.from(String(d.data || ""), "base64");
+      const b64 = String(d.data || "");
+      const bytes = Buffer.from(b64, "base64");
       await writeFile(file, bytes);
-      return `Screenshot saved: ${file} (${bytes.length} bytes, viewport ${d.viewportWidth}x${d.viewportHeight} @${d.deviceScaleFactor}x).`;
+      const summary = `Screenshot saved: ${file} (${bytes.length} bytes, viewport ${d.viewportWidth}x${d.viewportHeight} @${d.deviceScaleFactor}x).`;
+      const content = [{ type: "text", text: summary }];
+      if (a.inlineImage !== false && b64 && bytes.length <= 4 * 1024 * 1024) {
+        content.push({ type: "image", data: b64, mimeType });
+      }
+      return { content };
     },
   },
   {
@@ -700,8 +720,11 @@ async function handleRequest(msg) {
         return;
       }
       try {
-        const text = await tool.run(args);
-        send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: String(text) }] } });
+        const out = await tool.run(args);
+        const result = out && typeof out === "object" && Array.isArray(out.content)
+          ? out
+          : { content: [{ type: "text", text: String(out) }] };
+        send({ jsonrpc: "2.0", id, result });
       } catch (err) {
         send({ jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: `browser bridge error: ${String((err && err.message) || err)}` }] } });
       }
@@ -713,6 +736,7 @@ async function handleRequest(msg) {
   }
 }
 
+process.stdout.on("error", () => process.exit(0));
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on("line", (line) => {
   const trimmed = line.trim();

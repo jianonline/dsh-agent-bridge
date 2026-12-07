@@ -1,0 +1,77 @@
+# 更新日志（Changelog）
+
+本文件记录 **dsh-agent-bridge** 的所有重要变更。  
+English changelog: [CHANGELOG.md](CHANGELOG.md)
+
+## [1.5.0] - 2026-12-06
+
+### 修复（Fixed）
+- **MCP 配置稳定 Node 路径（`mcp-server/index.mjs`）**：修复 `--print-config` 与 `install-unix.sh --mcp-config` 在 macOS Homebrew 环境下输出带版本号的 `/opt/homebrew/Cellar/node/X.Y.Z/bin/node` 路径（`brew upgrade node` 后失效）的问题，改为优先输出稳定软链 `/opt/homebrew/bin/node` 或 `/usr/local/bin/node`。
+- **修复 `browser_snapshot` 对 `<input type="submit|button|reset">` 命名缺失与过滤遗漏（`background.js`）**：当按钮类 `<input>` 无 `innerText`/`aria-label` 时自动回退取 `e.value` 作为名称，并将 `n.value` 纳入 `filter` 匹配字段。
+- **去除复选框/单选框的 `value="on"` 噪声（`background.js`）**：`browser_snapshot` 不再为 `checkbox`/`radio` 输出误导性的默认 `value="on"`。
+- **下拉框标签空白归一化（`background.js`）**：`browser_select_option` 按可见文本匹配 `<option>` 时自动折叠内部换行与连续空白。
+- **MCP stdout 断开防护（`mcp-server/index.mjs`）**：为 `process.stdout` 增加 `EPIPE` 监听，防止客户端断开时产生未捕获异常。
+
+### 新增（Added）
+- **MCP `browser_shot` 内联图片回传（`mcp-server/index.mjs`）**：保存截图文件的同时自动附带标准 MCP `{ type: "image", data, mimeType }` 内容块（可通过 `inlineImage: false` 关闭，单张上限 4 MB），MCP 客户端一步即可直接看图。
+- **完善中英文项目文档**：新增 GitHub 主页 `README.md`、中文更新日志 `CHANGELOG.zh-CN.md`、双语发版说明 `RELEASE_NOTES.md`，并在 `scripts/check.mjs` 中新增 `--print-config` 防 Cellar 路径回归断言。
+
+## [1.4.0] - 2026-12-06
+
+### 新增（Added）
+- **零依赖通用 MCP stdio 服务（`mcp-server/index.mjs`）**：基于 Node.js 内置模块实现标准 Model Context Protocol（JSON-RPC 2.0），将全部 32 个 `browser_*` 工具暴露给 Claude Code、Cursor、Windsurf、Codex CLI、Gemini CLI、Cline、Zed、OpenCode 等任意 MCP Agent，无需 `npm install`；支持 `--print-config`、`--version`、`--help`。
+- **安装脚本 `--mcp-config` 选项（`install/install-unix.sh`）**：一键打印带本机绝对路径的 `mcpServers` JSON 配置，并自动赋予 `mcp-server/index.mjs` 可执行权限。
+- **端到端 MCP 集成测试（`scripts/check.mjs`）**：新增实时拉起 `server.py` + `mcp-server/index.mjs` 的 stdio JSON-RPC 集成测试，覆盖 `initialize`、32 个 `tools/list` 校验、`browser_ping` 完整往返与未知工具 `-32602` 错误处理。
+
+## [1.3.0] - 2026-12-06
+
+### 修复（Fixed）
+- **同 Tab 严格 FIFO 入队与 `inflightCount` 防泄漏（`background.js`）**：在 `pollLoop` 中 `await enqueueCommand(cmd)` 完成 <1ms 的 `pickTab` 键解析再入队，消除微任务乱序竞态并防止异常时计数泄漏。
+- **Shadow DOM 跨边界 `aria-hidden` 过滤（`background.js`）**：用沿 `parentElement` 与 `getRootNode().host` 逐层穿透的 `isAriaHidden()` 替代 `e.closest('[aria-hidden="true"]')`。
+- **`batch` 中 `click_at` 补齐双击与组合键透传（`background.js`）**：转发 `clickCount` 与 `modifiers`。
+- **CDP Cookie 读取前向兼容（`background.js`）**：`Network.getAllCookies` 失败时自动回退至 `Storage.getCookies`。
+
+## [1.2.0] - 2026-12-06
+
+### 修复（Fixed）
+- **同 Tab 命令队列键消歧（`background.js`）**：入队前先通过 `pickTab` 解析真实 `tabId`，避免 `"active"`/`match` 与显式 `tabId` 落入不同队列并发乱序。
+- **全工具 CSS 选择器统一穿透 Shadow DOM（`background.js`）**：统一使用 `__qDeep` 覆盖 `click`/`hover`/`contextClick`/`type`/`select`/`check`/`upload`/`shot(clip.selector)`/`waitFor`。
+- **长轮询期间 `/health` 在线状态准确追踪（`server.py`）**：新增 `_active_polls` 实时计数并在 `/health` 暴露 `activePolls`，避免长轮询超过 30 秒时误报离线。
+- **`browser_cookies` 支持 Tab 定位（`lib/index.js`）**：补齐 `tabId`/`match` 参数。
+
+### 新增（Added）
+- **原生历史导航（`browser_history`）**：基于 `chrome.tabs.goBack`/`goForward` 支持前进/后退与 `waitUntil: "load"`（工具总数达 32 个）。
+- **双击与组合键点击**：`browser_click` / `browser_click_at` / `browser_batch` 支持 `clickCount: 2` 与 `modifiers`。
+- **追加输入模式**：`browser_type` / `browser_batch` 支持 `clear: false` 在末尾追加文本。
+- **新开标签等待加载**：`browser_open` 支持 `waitUntil: "load"`。
+- **截图格式与压缩**：`browser_shot` 支持 `format`（`png`/`jpeg`/`webp`）与 `quality`（1–100）。
+
+## [1.1.0] - 2026-12-06
+
+### 修复（Fixed）
+- **解除 `pollLoop` 队头阻塞与 JS 弹窗死锁（`background.js`）**：改为有界并发派发（上限 16），同 Tab 串行、跨 Tab 并行，控制/诊断类指令（`dialog`/`tabs`/`ping`/`detach`/`console`/`network`）旁路即时执行。
+- **补齐 `wait_for`/`text`/`html` 的 iframe 与 Shadow DOM 支持（`background.js`, `lib/index.js`）**。
+- **零尺寸点击目标防护（`background.js`）**：宽高 `<= 0` 时报错而非误点 `(0, 0)`。
+- **导航 `waitUntil` 竞态修复（`background.js`）**：跟踪 `loading -> complete` 状态转换与目标 URL，防止旧页面假阳性返回。
+- **中继队列有界保护与 `_ts` 内部字段防泄漏（`server.py`）**：队列上限 256（满返回 503），返回响应前剔除 `_ts`。
+
+### 新增（Added）
+- **macOS 安装体验全面升级（`install/install-unix.sh`, `start-bridge.sh`, `INSTALL.md`）**：自动探测 Apple Silicon / Intel Homebrew 与 python.org Python 3.8+；改用 `plistlib` 生成 XML 安全的 `launchd` plist 并启用 `KeepAlive`；新增 `--status`、`--uninstall`、`--dsh-profile`、`--open-ext`。
+- **端到端连通性自检工具（`browser_ping`）**：一次返回 relay 版本、扩展连接状态与 RTT。
+
+## [1.0.0] - 2026-12-06
+
+### 修复（Fixed）
+- 修复 `tokenCandidates()` 源码路径查找、安装脚本同步用户配置目录与扩展 token `600` 权限、以及 `launchd`/`systemd` 启动竞态。
+- 将 `browser_batch` 收口到扩展端单次调用，修复小写不可达分支、失败错误渲染与 `wait_for` 动态超时。
+- 用 `evaluateHandleIn` + `DOM.getContentQuads({ objectId })` 修复跨域 iframe 坐标定位并消除 DOM 属性污染。
+- 为 `server.py` 增加超时孤儿命令自动丢弃与 `wait` 参数合法性裁剪。
+- 修复 `browser_snapshot` 先过滤再截断、`diff: true` 首次建立基线语义，并将 `disabled`/`readonly`/`expanded` 纳入签名。
+- 修复 `Space`/`Enter` 键盘 `text` 载荷、空串 `""` 清空输入框、裁剪截图 `captureBeyondViewport` 与截图文件名防重名。
+
+### 新增（Added）
+- 新增 `browser_dialog`、`browser_console`、`browser_network`、`browser_detach`。
+- 新增 Shadow DOM 穿透、`browser_key` 组合键 `modifiers`、`goto`/`reload` 的 `waitUntil`、扩展图标 `ON`/`OFF` 角标、`/health` 的 `extensionConnected` 字段及 `scripts/check.mjs` 实时中继集成测试。
+
+## [0.4.0] - 2026-12-06
+- 新增跨平台 `scripts/check.mjs` 语法与 Schema 校验、线程安全状态锁、32 MB 请求体上限、跨 frame 支持及 Windows/Unix 一键安装脚本。

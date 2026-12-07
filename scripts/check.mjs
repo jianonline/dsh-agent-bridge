@@ -392,7 +392,13 @@ async function runRelayIntegrationTests() {
         const badToolRes = await rpc(4, "tools/call", { name: "browser_nonexistent", arguments: {} });
         assert.equal(badToolRes.error.code, -32602);
 
-        console.log("OK   MCP stdio integration tests (initialize, 32 tools/list, browser_ping round-trip, error handling)");
+        // --print-config outputs valid JSON and avoids fragile Homebrew /Cellar/node/ paths
+        const cfgOut = execFileSync(process.execPath, ["mcp-server/index.mjs", "--print-config"], { cwd: ROOT, encoding: "utf8" });
+        const cfgJson = JSON.parse(cfgOut);
+        assert.ok(cfgJson.mcpServers && cfgJson.mcpServers["agent-bridge"]);
+        assert.equal(cfgJson.mcpServers["agent-bridge"].command.includes("/Cellar/node/"), false, "MCP config must not hardcode versioned Cellar node path");
+
+        console.log("OK   MCP stdio integration tests (initialize, 32 tools/list, browser_ping round-trip, config, error handling)");
       } finally {
         rl.close();
         mcpChild.kill("SIGTERM");

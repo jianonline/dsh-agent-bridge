@@ -768,9 +768,10 @@ async function execute(cmd) {
             const rootNode = e.getRootNode && e.getRootNode();
             const labelledBy = (e.getAttribute("aria-labelledby") || "").split(" ").filter(Boolean).map((id) => (rootNode && rootNode.getElementById ? rootNode.getElementById(id) : null) || document.getElementById(id)).filter(Boolean).map((n) => n.innerText || n.textContent || "").join(" ");
             const labels = e.labels ? Array.from(e.labels).map((n) => n.innerText || n.textContent || "").join(" ") : "";
-            const name = String(e.getAttribute("aria-label") || labelledBy || labels || e.innerText || e.textContent || e.getAttribute("placeholder") || e.title || e.getAttribute("alt") || "").trim().slice(0, 200);
+            const inputBtnValue = (tag === "input" && (e.type === "submit" || e.type === "button" || e.type === "reset")) ? e.value : "";
+            const name = String(e.getAttribute("aria-label") || labelledBy || labels || e.innerText || e.textContent || inputBtnValue || e.getAttribute("placeholder") || e.title || e.getAttribute("alt") || "").trim().slice(0, 200);
             const out = { ref, kind, name };
-            if (e.type !== "password" && "value" in e && e.value !== "") out.value = String(e.value).slice(0, 500);
+            if (e.type !== "password" && e.type !== "checkbox" && e.type !== "radio" && "value" in e && e.value !== "") out.value = String(e.value).slice(0, 500);
             if (e.href) out.href = e.href;
             if ("checked" in e) out.checked = !!e.checked;
             out.readonly = !!e.readOnly;
@@ -809,7 +810,7 @@ async function execute(cmd) {
           if (needle) {
             const beforeLen = workingNodes.length;
             workingNodes = workingNodes.filter((n) =>
-              [n.name, n.href, n.selector, n.kind].some((field) => String(field ?? "").toLowerCase().includes(needle))
+              [n.name, n.value, n.href, n.selector, n.kind].some((field) => String(field ?? "").toLowerCase().includes(needle))
             );
             filtered = beforeLen - workingNodes.length;
           }
@@ -945,7 +946,7 @@ async function execute(cmd) {
           const options = Array.from(e.options);
           const option = ${p.value !== undefined
             ? `options.find((o) => o.value === ${sel(String(p.value))})`
-            : `options.find((o) => (o.label || o.textContent || "").trim() === ${sel(String(p.label))})`};
+            : `(() => { const norm = (s) => String(s || "").replace(/\\s+/g, " ").trim(); const want = norm(${sel(String(p.label))}); return options.find((o) => norm(o.label || o.textContent) === want); })()`};
           if (!option || option.disabled) return {error: "matching option not found or disabled"};
           e.scrollIntoView({behavior: "instant", block: "center", inline: "center"});
           const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set;
