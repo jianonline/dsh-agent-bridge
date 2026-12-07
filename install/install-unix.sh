@@ -1,21 +1,23 @@
 #!/usr/bin/env bash
-# DSH Agent Bridge - one-click installer for macOS and Linux.
+# DSH Agent Bridge - one-click installer, upgrader, status & uninstaller for macOS and Linux.
 #
-#   ./install/install-unix.sh                 # install in place (this checkout)
+#   ./install/install-unix.sh                        # install/upgrade in place (this checkout)
 #   ./install/install-unix.sh --dest ~/apps/DSH-Agent-Bridge
-#   ./install/install-unix.sh --no-autostart  # do not register a login item
-#   ./install/install-unix.sh --no-start      # do not start the relay now
-#
-# It creates the local auth token, restarts/starts the relay on 127.0.0.1:9231
-# and, unless disabled, registers a login item (launchd on macOS, systemd --user
-# on Linux, XDG autostart as a fallback). The Chrome extension is loaded by hand
-# from chrome://extensions - see the path printed at the end.
+#   ./install/install-unix.sh --dsh-profile default  # also register bundle in a DSH profile
+#   ./install/install-unix.sh --open-ext             # macOS: reveal extension folder in Finder
+#   ./install/install-unix.sh --status               # show relay, extension & autostart status
+#   ./install/install-unix.sh --uninstall            # stop relay and remove login autostart
+#   ./install/install-unix.sh --no-autostart         # do not register a login item
+#   ./install/install-unix.sh --no-start             # do not start the relay now
 set -euo pipefail
 
 SRC_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEST_ROOT="$SRC_ROOT"
 AUTOSTART=1
 START=1
+MODE="install"
+DSH_PROFILE=""
+OPEN_EXT=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -24,6 +26,14 @@ while [ $# -gt 0 ]; do
       DEST_ROOT="$2"
       shift 2
       ;;
+    --dsh-profile)
+      [ $# -ge 2 ] && [ -n "$2" ] || { echo "error: --dsh-profile requires a profile name" >&2; exit 2; }
+      DSH_PROFILE="$2"
+      shift 2
+      ;;
+    --open-ext) OPEN_EXT=1; shift ;;
+    --status) MODE="status"; shift ;;
+    --uninstall) MODE="uninstall"; shift ;;
     --no-autostart) AUTOSTART=0; shift ;;
     --no-start) START=0; shift ;;
     -h|--help) sed -n '2,12p' "${BASH_SOURCE[0]}"; exit 0 ;;
@@ -31,73 +41,45 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-PORT=9231
+PORT="${DSH_AGENT_BRIDGE_PORT:-9231}"
 LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/dsh-agent-bridge"
+USER_TOKEN_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/dsh-agent-bridge"
+PLIST="$HOME/Library/LaunchAgents/com.dsh.agent-bridge.plist"
+SYSTEMD_UNIT="$HOME/.config/systemd/user/dsh-agent-bridge.service"
+XDG_DESKTOP="$HOME/.config/autostart/dsh-agent-bridge.desktop"
+OS_NAME="$(uname -s)"
+
 say() { printf '%s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
-PY=""
-for cand in python3 python; do
-  if command -v "$cand" >/dev/null 2>&1; then
-    if "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)' 2>/dev/null; then
-      PY="$(command -v "$cand")"
-      break
+find_python() {
+  local cand resolved
+  local candidates=(
+    "${DSH_AGENT_BRIDGE_PYTHON:-}"
+    "/opt/homebrew/bin/python3"
+    "/usr/local/bin/python3"
+    "/Library/Frameworks/Python.framework/Versions/Current/bin/python3"
+    "$HOME/.pyenv/shims/python3"
+    "$HOME/.asdf/shims/python3"
+    "python3"
+    "python"
+  )
+  for cand in "${candidates[@]}"; do
+    [ -n "$cand" ] || continue
+    if [[ "$cand" == /* ]]; then
+      [ -x "$cand" ] || continue
+      resolved="$cand"
+    else
+      resolved="$(command -v "$cand" 2>/dev/null || true)"
+      [ -n "$resolved" ] || continue
     fi
-  fi
-done
-[ -n "$PY" ] || die "Python 3.8+ not found (install python3 and retry)"
-say "python: $PY"
-
-mkdir -p "$DEST_ROOT"
-DEST_ROOT="$(cd "$DEST_ROOT" && pwd)"
-
-if [ "$DEST_ROOT" != "$SRC_ROOT" ]; then
-  if command -v rsync >/dev/null 2>&1; then
-    rsync -a --exclude '.git' --exclude 'node_modules' --exclude 'bridge-token.txt' --exclude '*.bak-*' \
-      "$SRC_ROOT"/ "$DEST_ROOT"/
-  else
-    (cd "$SRC_ROOT" && tar --exclude='./.git' --exclude='*/node_modules' --exclude='bridge-token.txt' --exclude='*.bak-*' -cf - .) \
-      | (cd "$DEST_ROOT" && tar -xf -)
-  fi
-  say "installed into: $DEST_ROOT"
-fi
-
-chmod +x "$DEST_ROOT/start-bridge.sh" "$DEST_ROOT/install/install-unix.sh" 2>/dev/null || true
-
-RELAY_DIR="$DEST_ROOT/chrome-cdp/agent-bridge"
-EXT_DIR="$RELAY_DIR/extension"
-[ -f "$RELAY_DIR/server.py" ] || die "server.py missing under $RELAY_DIR"
-[ -f "$EXT_DIR/manifest.json" ] || die "extension manifest missing under $EXT_DIR"
-
-if [ ! -f "$RELAY_DIR/deployment.txt" ]; then
-  if [ "$DEST_ROOT" = "$SRC_ROOT" ]; then
-    printf 'source\n' > "$RELAY_DIR/deployment.txt"
-  else
-    printf 'installed\n' > "$RELAY_DIR/deployment.txt"
-  fi
-fi
-
-# One shared token for relay and extension; regenerate only when absent or short.
-TOKEN_FILE="$RELAY_DIR/bridge-token.txt"
-if [ -f "$TOKEN_FILE" ] && "$PY" -c 'import sys; t=open(sys.argv[1], encoding="utf-8").read().strip(); raise SystemExit(0 if len(t) >= 40 else 1)' "$TOKEN_FILE" 2>/dev/null; then
-  say "token: reusing $TOKEN_FILE"
-else
-  "$PY" - "$TOKEN_FILE" <<'PYEOF'
-import base64, os, sys
-raw = base64.b64encode(os.urandom(48)).decode("ascii").replace("+", "").replace("/", "").replace("=", "")
-token = raw[:43]
-with open(sys.argv[1], "w", encoding="ascii", newline="\n") as fh:
-    fh.write(token + "\n")
-PYEOF
-  chmod 600 "$TOKEN_FILE" 2>/dev/null || true
-  say "token: generated $TOKEN_FILE"
-fi
-cp -f "$TOKEN_FILE" "$EXT_DIR/bridge-token.txt"
-chmod 600 "$EXT_DIR/bridge-token.txt" 2>/dev/null || true
-USER_TOKEN_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/dsh-agent-bridge"
-mkdir -p "$USER_TOKEN_DIR" 2>/dev/null || true
-cp -f "$TOKEN_FILE" "$USER_TOKEN_DIR/bridge-token.txt" 2>/dev/null || true
-chmod 600 "$USER_TOKEN_DIR/bridge-token.txt" 2>/dev/null || true
+    if "$resolved" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)' 2>/dev/null; then
+      printf '%s\n' "$resolved"
+      return 0
+    fi
+  done
+  return 1
+}
 
 stop_existing_relay() {
   # Stop tracked PID first if it points to server.py
@@ -132,23 +114,155 @@ stop_existing_relay() {
   done
 }
 
+if [ "$MODE" = "status" ]; then
+  say "=== DSH Agent Bridge Status ==="
+  health_json="$(curl -fsS -m 2 "http://127.0.0.1:$PORT/health" 2>/dev/null || true)"
+  if [ -n "$health_json" ]; then
+    PY_STATUS="$(find_python || true)"
+    if [ -n "$PY_STATUS" ]; then
+      "$PY_STATUS" - "$health_json" <<'PYEOF'
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+except Exception:
+    print("relay: reachable (non-JSON response)")
+    raise SystemExit(0)
+print(f"relay:      running (version={d.get('version')}, deployment={d.get('deployment')})")
+print(f"serverDir:  {d.get('serverDir')}")
+print(f"extension:  {'connected' if d.get('extensionConnected') else 'NOT connected'}")
+stats = d.get("stats") or {}
+print(f"stats:      polls={stats.get('polls', 0)}, cmds={stats.get('cmds', 0)}, expired={stats.get('expired', 0)}")
+PYEOF
+    else
+      say "relay:      running ($health_json)"
+    fi
+  else
+    say "relay:      NOT running on 127.0.0.1:$PORT"
+  fi
+  if [ "$OS_NAME" = "Darwin" ]; then
+    if [ -f "$PLIST" ]; then
+      if launchctl print "gui/$(id -u)/com.dsh.agent-bridge" >/dev/null 2>&1; then
+        say "autostart:  loaded ($PLIST)"
+      else
+        say "autostart:  installed but not loaded ($PLIST)"
+      fi
+    else
+      say "autostart:  not configured"
+    fi
+  else
+    if [ -f "$SYSTEMD_UNIT" ]; then
+      say "autostart:  $SYSTEMD_UNIT"
+    elif [ -f "$XDG_DESKTOP" ]; then
+      say "autostart:  $XDG_DESKTOP"
+    else
+      say "autostart:  not configured"
+    fi
+  fi
+  if [ -f "$USER_TOKEN_DIR/bridge-token.txt" ]; then
+    say "user token: $USER_TOKEN_DIR/bridge-token.txt"
+  fi
+  exit 0
+fi
+
+if [ "$MODE" = "uninstall" ]; then
+  if [ "$OS_NAME" = "Darwin" ]; then
+    launchctl bootout "gui/$(id -u)/com.dsh.agent-bridge" >/dev/null 2>&1 || launchctl unload "$PLIST" >/dev/null 2>&1 || true
+    rm -f "$PLIST"
+    say "removed launchd agent: $PLIST"
+  else
+    if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+      systemctl --user disable --now dsh-agent-bridge.service >/dev/null 2>&1 || true
+    fi
+    rm -f "$SYSTEMD_UNIT" "$XDG_DESKTOP"
+    say "removed autostart entries"
+  fi
+  stop_existing_relay
+  say "stopped relay on 127.0.0.1:$PORT"
+  say ""
+  say "Uninstall complete. Remember to also:"
+  say "  1. Remove 'DSH Agent Bridge' from chrome://extensions"
+  say "  2. Remove 'dsh-agent-bridge' from your DSH profile if no longer needed"
+  exit 0
+fi
+
+PY="$(find_python)" || die "Python 3.8+ not found (macOS: brew install python3; Linux: install python3)"
+say "python: $PY"
+
+mkdir -p "$DEST_ROOT"
+DEST_ROOT="$(cd "$DEST_ROOT" && pwd)"
+
+if [ "$DEST_ROOT" != "$SRC_ROOT" ]; then
+  if command -v rsync >/dev/null 2>&1; then
+    rsync -a --exclude '.git' --exclude 'node_modules' --exclude '__pycache__' --exclude 'bridge-token.txt' --exclude '*.bak-*' \
+      "$SRC_ROOT"/ "$DEST_ROOT"/
+  else
+    (cd "$SRC_ROOT" && tar --exclude='./.git' --exclude='*/node_modules' --exclude='*/__pycache__' --exclude='bridge-token.txt' --exclude='*.bak-*' -cf - .) \
+      | (cd "$DEST_ROOT" && tar -xf -)
+  fi
+  say "installed into: $DEST_ROOT"
+fi
+
+chmod +x "$DEST_ROOT/start-bridge.sh" "$DEST_ROOT/install/install-unix.sh" 2>/dev/null || true
+
+RELAY_DIR="$DEST_ROOT/chrome-cdp/agent-bridge"
+EXT_DIR="$RELAY_DIR/extension"
+[ -f "$RELAY_DIR/server.py" ] || die "server.py missing under $RELAY_DIR"
+[ -f "$EXT_DIR/manifest.json" ] || die "extension manifest missing under $EXT_DIR"
+
+if [ ! -f "$RELAY_DIR/deployment.txt" ]; then
+  if [ "$DEST_ROOT" = "$SRC_ROOT" ]; then
+    printf 'source\n' > "$RELAY_DIR/deployment.txt"
+  else
+    printf 'installed\n' > "$RELAY_DIR/deployment.txt"
+  fi
+fi
+
+# One shared token for relay, extension, and user config; regenerate only when absent or short.
+TOKEN_FILE="$RELAY_DIR/bridge-token.txt"
+if [ -f "$TOKEN_FILE" ] && "$PY" -c 'import sys; t=open(sys.argv[1], encoding="utf-8").read().strip(); raise SystemExit(0 if len(t) >= 40 else 1)' "$TOKEN_FILE" 2>/dev/null; then
+  say "token: reusing $TOKEN_FILE"
+else
+  "$PY" - "$TOKEN_FILE" <<'PYEOF'
+import base64, os, sys
+raw = base64.b64encode(os.urandom(48)).decode("ascii").replace("+", "").replace("/", "").replace("=", "")
+token = raw[:43]
+with open(sys.argv[1], "w", encoding="ascii", newline="\n") as fh:
+    fh.write(token + "\n")
+PYEOF
+  chmod 600 "$TOKEN_FILE" 2>/dev/null || true
+  say "token: generated $TOKEN_FILE"
+fi
+cp -f "$TOKEN_FILE" "$EXT_DIR/bridge-token.txt"
+chmod 600 "$EXT_DIR/bridge-token.txt" 2>/dev/null || true
+mkdir -p "$USER_TOKEN_DIR" 2>/dev/null || true
+cp -f "$TOKEN_FILE" "$USER_TOKEN_DIR/bridge-token.txt" 2>/dev/null || true
+chmod 600 "$USER_TOKEN_DIR/bridge-token.txt" 2>/dev/null || true
+
 if [ "$AUTOSTART" -eq 1 ]; then
-  case "$(uname -s)" in
+  case "$OS_NAME" in
     Darwin)
-      PLIST="$HOME/Library/LaunchAgents/com.dsh.agent-bridge.plist"
-      mkdir -p "$(dirname "$PLIST")"
-      cat > "$PLIST" <<PLISTEOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>Label</key><string>com.dsh.agent-bridge</string>
-  <key>ProgramArguments</key><array><string>$PY</string><string>$RELAY_DIR/server.py</string></array>
-  <key>WorkingDirectory</key><string>$RELAY_DIR</string>
-  <key>RunAtLoad</key><true/>
-  <key>StandardOutPath</key><string>$HOME/Library/Logs/dsh-agent-bridge.log</string>
-  <key>StandardErrorPath</key><string>$HOME/Library/Logs/dsh-agent-bridge.log</string>
-</dict></plist>
-PLISTEOF
+      mkdir -p "$(dirname "$PLIST")" "$HOME/Library/Logs"
+      # Generate plist via Python plistlib so paths containing spaces, Chinese, or '&' stay XML-valid.
+      "$PY" - "$PLIST" "$PY" "$RELAY_DIR" "$HOME/Library/Logs/dsh-agent-bridge.log" "$PORT" <<'PYEOF'
+import plistlib, sys
+plist_path, py_bin, relay_dir, log_path, port = sys.argv[1:6]
+data = {
+    "Label": "com.dsh.agent-bridge",
+    "ProgramArguments": [py_bin, f"{relay_dir}/server.py"],
+    "WorkingDirectory": relay_dir,
+    "RunAtLoad": True,
+    "KeepAlive": {"SuccessfulExit": False},
+    "EnvironmentVariables": {
+        "PYTHONUNBUFFERED": "1",
+        "LC_ALL": "en_US.UTF-8",
+        "DSH_AGENT_BRIDGE_PORT": str(port),
+    },
+    "StandardOutPath": log_path,
+    "StandardErrorPath": log_path,
+}
+with open(plist_path, "wb") as fh:
+    plistlib.dump(data, fh)
+PYEOF
       launchctl bootout "gui/$(id -u)/com.dsh.agent-bridge" >/dev/null 2>&1 || launchctl unload "$PLIST" >/dev/null 2>&1 || true
       if [ "$START" -eq 1 ]; then
         stop_existing_relay
@@ -162,15 +276,16 @@ PLISTEOF
       ;;
     *)
       if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
-        UNIT_DIR="$HOME/.config/systemd/user"
-        mkdir -p "$UNIT_DIR"
-        cat > "$UNIT_DIR/dsh-agent-bridge.service" <<UNITEOF
+        mkdir -p "$(dirname "$SYSTEMD_UNIT")"
+        cat > "$SYSTEMD_UNIT" <<UNITEOF
 [Unit]
-Description=DSH Agent Bridge relay (127.0.0.1:9231)
+Description=DSH Agent Bridge relay (127.0.0.1:$PORT)
 
 [Service]
 Type=simple
 WorkingDirectory=$RELAY_DIR
+Environment=PYTHONUNBUFFERED=1
+Environment=DSH_AGENT_BRIDGE_PORT=$PORT
 ExecStart=$PY $RELAY_DIR/server.py
 Restart=on-failure
 
@@ -183,12 +298,11 @@ UNITEOF
           stop_existing_relay
           systemctl --user restart dsh-agent-bridge.service >/dev/null 2>&1 || true
         fi
-        say "autostart: $UNIT_DIR/dsh-agent-bridge.service"
+        say "autostart: $SYSTEMD_UNIT"
         say "note: run 'loginctl enable-linger $USER' once if the relay should start before login."
       else
-        AUTODIR="$HOME/.config/autostart"
-        mkdir -p "$AUTODIR"
-        cat > "$AUTODIR/dsh-agent-bridge.desktop" <<DESKEOF
+        mkdir -p "$(dirname "$XDG_DESKTOP")"
+        cat > "$XDG_DESKTOP" <<DESKEOF
 [Desktop Entry]
 Type=Application
 Name=DSH Agent Bridge relay
@@ -196,7 +310,7 @@ Exec=$DEST_ROOT/start-bridge.sh
 X-GNOME-Autostart-enabled=true
 NoDisplay=true
 DESKEOF
-        say "autostart: $AUTODIR/dsh-agent-bridge.desktop"
+        say "autostart: $XDG_DESKTOP"
       fi
       ;;
   esac
@@ -219,8 +333,28 @@ else
   say "relay: not started (--no-start)"
 fi
 
+if [ -n "$DSH_PROFILE" ]; then
+  if command -v dsh >/dev/null 2>&1; then
+    say "dsh: adding bundle to profile '$DSH_PROFILE'..."
+    dsh plugin --profile "$DSH_PROFILE" add "$DEST_ROOT/dsh-agent-bridge" \
+      || say "warning: 'dsh plugin add' failed; add '$DEST_ROOT/dsh-agent-bridge' manually"
+  else
+    say "warning: 'dsh' not found in PATH; add '$DEST_ROOT/dsh-agent-bridge' to your DSH profile manually"
+  fi
+fi
+
+if [ "$OPEN_EXT" -eq 1 ] && [ "$OS_NAME" = "Darwin" ] && command -v open >/dev/null 2>&1; then
+  open "$EXT_DIR" >/dev/null 2>&1 || true
+fi
+
 say ""
-say "Done. Load the unpacked Chrome extension from:"
-say "  $EXT_DIR"
-say "Then open chrome://extensions, enable Developer mode, 'Load unpacked', pick that folder,"
-say "and make sure the DSH bundle 'dsh-agent-bridge' is installed in your DSH profile."
+say "Done. Next steps:"
+say "  1. Load (or reload) the unpacked Chrome extension from:"
+say "       $EXT_DIR"
+say "     Open chrome://extensions -> Developer mode -> 'Load unpacked' -> pick that folder."
+if [ -z "$DSH_PROFILE" ]; then
+  say "  2. Install the DSH bundle in your DSH profile (if not already added):"
+  say "       dsh plugin --profile <name> add \"$DEST_ROOT/dsh-agent-bridge\""
+fi
+say "  3. Verify anytime with:"
+say "       $DEST_ROOT/install/install-unix.sh --status"

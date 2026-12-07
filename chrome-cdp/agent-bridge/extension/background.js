@@ -248,20 +248,24 @@ const tabsGet = (id) =>
     });
   });
 
-function waitForTabComplete(tabId, timeoutMs = 15000) {
+function waitForTabComplete(tabId, timeoutMs = 15000, expectedUrl = null) {
   const budget = Number.isInteger(timeoutMs) && timeoutMs > 0 ? Math.min(180000, timeoutMs) : 15000;
   return new Promise((resolve) => {
     let settled = false;
+    let sawLoading = false;
     const finish = (loaded) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(fallbackTimer);
       chrome.tabs.onUpdated.removeListener(onUpdated);
       chrome.tabs.onRemoved.removeListener(onRemoved);
       resolve({ loaded });
     };
     const onUpdated = (id, info) => {
-      if (id === tabId && info.status === "complete") finish(true);
+      if (id !== tabId) return;
+      if (info.status === "loading" || info.url) sawLoading = true;
+      if (info.status === "complete" && sawLoading) finish(true);
     };
     const onRemoved = (id) => {
       if (id === tabId) finish(false);
@@ -269,11 +273,14 @@ function waitForTabComplete(tabId, timeoutMs = 15000) {
     chrome.tabs.onUpdated.addListener(onUpdated);
     chrome.tabs.onRemoved.addListener(onRemoved);
     const timer = setTimeout(() => finish(false), budget);
-    setTimeout(async () => {
+    const fallbackTimer = setTimeout(async () => {
       if (settled) return;
       const cur = await tabsGet(tabId);
-      if (cur && cur.status === "complete") finish(true);
-    }, 150);
+      if (!cur || cur.status !== "complete") return;
+      if (sawLoading || !expectedUrl || cur.url === expectedUrl || (cur.url && cur.url.startsWith(expectedUrl))) {
+        finish(true);
+      }
+    }, 450);
   });
 }
 
@@ -454,6 +461,7 @@ function targetExpr(p) {
       if (!e || !e.isConnected) return null;
       e.scrollIntoView({behavior: "instant", block: "center", inline: "center"});
       const r = e.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return {zeroBox: true};
       return {x: r.x + r.width / 2, y: r.y + r.height / 2, w: r.width, h: r.height};
     })()`;
   }
@@ -463,6 +471,7 @@ function targetExpr(p) {
       if (!e) return null;
       e.scrollIntoView({behavior: "instant", block: "center", inline: "center"});
       const r = e.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return {zeroBox: true};
       return {x: r.x + r.width / 2, y: r.y + r.height / 2, w: r.width, h: r.height};
     })()`;
   }
@@ -506,6 +515,9 @@ async function targetBox(tabId, frame, p) {
     const box = await evaluate(tabId, expr);
     if (!box) {
       throw new Error(Number.isInteger(p.ref) ? `stale or unknown ref: ${p.ref}` : `selector not found: ${p.selector}`);
+    }
+    if (box.zeroBox) {
+      throw new Error("target has no layout box (width or height is 0)");
     }
     return box;
   }
@@ -579,7 +591,7 @@ async function execute(cmd) {
       const t = await pickTab(p);
       if (!t) throw new Error("no matching tab");
       const wait = p.waitUntil === "load" || p.waitUntil === "complete" || p.waitUntil === true;
-      const waitTask = wait ? waitForTabComplete(t.id, p.timeoutMs) : null;
+      const waitTask = wait ? waitForTabComplete(t.id, p.timeoutMs, p.url) : null;
       await tabsUpdate(t.id, { url: p.url });
       if (waitTask) {
         const res = await waitTask;
@@ -592,7 +604,7 @@ async function execute(cmd) {
       const t = await pickTab(p);
       if (!t) throw new Error("no matching tab");
       const wait = p.waitUntil === "load" || p.waitUntil === "complete" || p.waitUntil === true;
-      const waitTask = wait ? waitForTabComplete(t.id, p.timeoutMs) : null;
+      const waitTask = wait ? waitForTabComplete(t.id, p.timeoutMs, null) : null;
       await new Promise((r) => chrome.tabs.reload(t.id, {}, r));
       if (waitTask) {
         const res = await waitTask;
@@ -614,16 +626,19 @@ async function execute(cmd) {
       const t = await pickTab(p);
       if (!t) throw new Error("no matching tab");
       await attach(t.id);
-      return { tabId: t.id, value: await evaluate(t.id, "document.body ? document.body.innerText : ''") };
+      const frame = await resolveFrame(t.id, p);
+      const value = await evaluateIn(t.id, "document.body ? document.body.innerText : ''", evalFrameId(frame));
+      return { tabId: t.id, frameId: frame.frameId, value };
     }
 
     case "html": {
       const t = await pickTab(p);
       if (!t) throw new Error("no matching tab");
       await attach(t.id);
+      const frame = await resolveFrame(t.id, p);
       const max = p.max || 20000;
-      const v = await evaluate(t.id, "document.documentElement.outerHTML");
-      return { tabId: t.id, value: String(v || "").slice(0, max) };
+      const v = await evaluateIn(t.id, "document.documentElement.outerHTML", evalFrameId(frame));
+      return { tabId: t.id, frameId: frame.frameId, value: String(v || "").slice(0, max) };
     }
 
     case "snapshot": {
@@ -782,14 +797,27 @@ async function execute(cmd) {
       const t = await pickTab(p);
       if (!t) throw new Error("no matching tab");
       await attach(t.id);
+      const frame = await resolveFrame(t.id, p);
       const checks = [];
-      if (p.selector) checks.push(`!!document.querySelector(${sel(p.selector)})`);
+      if (p.selector) checks.push(`!!queryDeep(document, ${sel(p.selector)})`);
       if (p.text) checks.push(`!!document.body && document.body.innerText.includes(${sel(p.text)})`);
       if (p.url) checks.push(`location.href.includes(${sel(p.url)})`);
       if (p.expression) checks.push(`Boolean(await (${p.expression}))`);
       if (!checks.length) throw new Error("waitFor needs selector, text, url, or expression");
       const budget = Number.isInteger(p.timeoutMs) && p.timeoutMs > 0 ? p.timeoutMs : 15000;
       const expr = `(async () => {
+        const queryDeep = (root, selector) => {
+          if (!root || !root.querySelector) return null;
+          const direct = root.querySelector(selector);
+          if (direct) return direct;
+          for (const el of root.querySelectorAll("*")) {
+            if (el.shadowRoot) {
+              const hit = queryDeep(el.shadowRoot, selector);
+              if (hit) return hit;
+            }
+          }
+          return null;
+        };
         const started = Date.now();
         const deadline = started + ${budget};
         while (Date.now() < deadline) {
@@ -798,8 +826,8 @@ async function execute(cmd) {
         }
         return { met: false, waitedMs: Date.now() - started };
       })()`;
-      const r = await evaluate(t.id, expr);
-      return { tabId: t.id, met: r.met === true, waitedMs: r.waitedMs };
+      const r = await evaluateIn(t.id, expr, evalFrameId(frame));
+      return { tabId: t.id, frameId: frame.frameId, met: r.met === true, waitedMs: r.waitedMs };
     }
 
     case "scroll": {
@@ -1441,11 +1469,66 @@ async function execute(cmd) {
   }
 }
 
+const CONCURRENT_ACTIONS = new Set(["dialog", "tabs", "ping", "detach", "console", "network"]);
+const MAX_INFLIGHT = 16;
+const tabQueues = new Map();
+let inflightCount = 0;
+
+function commandQueueKey(cmd) {
+  const p = (cmd && cmd.params) || {};
+  if (p.tabId != null) return `tab:${p.tabId}`;
+  if (p.match) return `match:${p.match}`;
+  if (p.index != null) return `index:${p.index}`;
+  return "active";
+}
+
+function dispatchCommand(cmd) {
+  inflightCount += 1;
+  const run = async () => {
+    let out;
+    try {
+      out = { id: cmd.id, ok: true, data: await execute(cmd) };
+    } catch (e) {
+      out = { id: cmd.id, ok: false, error: String((e && e.message) || e) };
+    }
+    try {
+      const posted = await bridgeFetch("/result", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(out),
+      });
+      if (!posted.ok) setBadge(false);
+    } catch (_) {
+      setBadge(false);
+    }
+  };
+
+  if (CONCURRENT_ACTIONS.has(cmd.action)) {
+    run().finally(() => {
+      inflightCount = Math.max(0, inflightCount - 1);
+    });
+    return;
+  }
+
+  const key = commandQueueKey(cmd);
+  const prev = tabQueues.get(key) || Promise.resolve();
+  const next = prev.catch(() => {}).then(run);
+  const tail = next.finally(() => {
+    inflightCount = Math.max(0, inflightCount - 1);
+    if (tabQueues.get(key) === tail) tabQueues.delete(key);
+  });
+  tabQueues.set(key, tail);
+}
+
 async function pollLoop() {
   if (polling) return;
   polling = true;
   let backoffMs = 1500;
   for (;;) {
+    if (inflightCount >= MAX_INFLIGHT) {
+      await new Promise((r) => setTimeout(r, 100));
+      continue;
+    }
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 28000);
     try {
@@ -1455,18 +1538,7 @@ async function pollLoop() {
       setBadge(true);
       backoffMs = 1500;
       if (!cmd || cmd.none) continue;
-      let out;
-      try {
-        out = { id: cmd.id, ok: true, data: await execute(cmd) };
-      } catch (e) {
-        out = { id: cmd.id, ok: false, error: String((e && e.message) || e) };
-      }
-      const posted = await bridgeFetch("/result", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(out),
-      });
-      if (!posted.ok) throw new Error("relay result post failed: " + posted.status);
+      dispatchCommand(cmd);
     } catch (e) {
       setBadge(false);
       await new Promise((r) => setTimeout(r, backoffMs));

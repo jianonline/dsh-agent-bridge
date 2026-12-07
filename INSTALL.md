@@ -1,6 +1,6 @@
 # DSH Agent Bridge — 安装与使用说明
 
-版本：DSH bundle `0.4.0` / Chrome extension `1.3.0` / relay `0.4.0`
+版本：DSH bundle `1.1.0` / Chrome extension `1.5.0` / relay `1.1.0`
 
 本仓库保存完整的 DSH Agent Bridge：DSH 工具插件、本地 command relay、Chrome MV3 扩展与启动/安装脚本。
 仓库是私有的，**鉴权 token 不入库**——每台机器安装时自行生成。
@@ -9,7 +9,30 @@
 
 ## 一键安装与升级
 
-三平台脚本都会：生成（或复用）本地 token → 自动停止旧版 relay 并启动新进程 → 注册开机/登录自启 → 打印要加载的扩展目录。拉取仓库更新后直接重新运行安装脚本即可完成原地升级。
+三平台脚本都会：生成（或复用）本地 token 并同步至扩展与用户配置目录 → 自动停止旧版 relay 并启动新进程 → 注册开机/登录自启 → 打印要加载的扩展目录。拉取仓库更新后直接重新运行安装脚本即可完成原地升级。
+
+### macOS（Apple Silicon / Intel）
+
+```bash
+# 原地安装/升级（自动定位 Homebrew / python.org Python 3.8+，生成 XML 安全的 launchd plist 并开启崩溃自启）
+./install/install-unix.sh
+
+# 一步到位：安装 + 自动注册进 DSH profile + 在 Finder 中打开扩展目录方便加载
+./install/install-unix.sh --dsh-profile default --open-ext
+
+# 安装到独立目录
+./install/install-unix.sh --dest ~/apps/DSH-Agent-Bridge
+
+# 随时查看 relay、扩展在线状态与 launchd 自启状态
+./install/install-unix.sh --status
+
+# 一键停止服务并卸载 launchd 自启项
+./install/install-unix.sh --uninstall
+```
+
+- 自启配置位于 `~/Library/LaunchAgents/com.dsh.agent-bridge.plist`（通过 `plistlib` 生成，完全兼容含空格或中文的路径），日志位于 `~/Library/Logs/dsh-agent-bridge.log`。
+- 自动启用 `KeepAlive`（仅非零退出时拉起），异常退出会自动恢复。
+- 支持通过 `DSH_AGENT_BRIDGE_PYTHON` 指定 Python 路径，通过 `DSH_AGENT_BRIDGE_PORT` 覆盖默认端口 `9231`。
 
 ### Windows 11（10 / Server 同样适用）
 
@@ -17,7 +40,7 @@
 powershell -ExecutionPolicy Bypass -File install\install-windows.ps1
 ```
 
-默认装到 `%LOCALAPPDATA%\DSH-Agent-Bridge`，自启写 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\agent-bridge.vbs`。
+默认装到 `%LOCALAPPDATA%\DSH-Agent-Bridge`，自启写 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\agent-bridge.vbs`，并同步 token 至 `%LOCALAPPDATA%\dsh-agent-bridge\bridge-token.txt`。
 
 ```powershell
 # 指定目录 / 不注册自启 / 先不启动
@@ -25,15 +48,6 @@ powershell -ExecutionPolicy Bypass -File install\install-windows.ps1 -Dest "D:\T
 powershell -ExecutionPolicy Bypass -File install\install-windows.ps1 -NoAutostart
 powershell -ExecutionPolicy Bypass -File install\install-windows.ps1 -NoStart
 ```
-
-### macOS
-
-```bash
-./install/install-unix.sh
-```
-
-自启写 `~/Library/LaunchAgents/com.dsh.agent-bridge.plist`（launchd，登录时启动）。
-安装到别处：`./install/install-unix.sh --dest ~/apps/DSH-Agent-Bridge`。
 
 ### Linux
 
@@ -46,6 +60,8 @@ powershell -ExecutionPolicy Bypass -File install\install-windows.ps1 -NoStart
 
 ```bash
 ./install/install-unix.sh --dest ~/apps/DSH-Agent-Bridge --no-autostart
+./install/install-unix.sh --status
+./install/install-unix.sh --uninstall
 ```
 
 > 三平台都需要 Python 3.8+。macOS/Linux 需 `curl`（自检 health 用）。
@@ -71,7 +87,7 @@ powershell -ExecutionPolicy Bypass -File install\install-windows.ps1 -NoStart
    python3 -c "import base64,os;print(base64.b64encode(os.urandom(48)).decode().replace('+','').replace('/','').replace('=','')[:43])" \
      > chrome-cdp/agent-bridge/bridge-token.txt
    cp chrome-cdp/agent-bridge/bridge-token.txt chrome-cdp/agent-bridge/extension/bridge-token.txt
-   chmod 600 chrome-cdp/agent-bridge/bridge-token.txt
+   chmod 600 chrome-cdp/agent-bridge/bridge-token.txt chrome-cdp/agent-bridge/extension/bridge-token.txt
    ```
 
    token 至少 40 字符，仅本机保存；`.gitignore` 已排除 `bridge-token.txt`。不要提交、打印或分享。
@@ -83,20 +99,20 @@ powershell -ExecutionPolicy Bypass -File install\install-windows.ps1 -NoStart
 
    脚本幂等：已在 `127.0.0.1:9231` 监听就直接退出，不会重复启动。自检：
 
-   ```
+   ```bash
    curl http://127.0.0.1:9231/health
    ```
 
 3. **加载 Chrome 扩展**
 
    `chrome://extensions` → 打开「开发者模式」→「加载已解压的扩展程序」→ 选
-   `chrome-cdp/agent-bridge/extension`。升级扩展代码后点击卡片右下角刷新按钮（↻）重载即可。
+   `chrome-cdp/agent-bridge/extension`。扩展图标角标会显示绿 `ON`（已连上 relay）或红 `OFF`（未连接）。升级扩展代码后点击卡片右下角刷新按钮（↻）重载即可。
 
    根目录的 `manifest.json` 只是兼容别名（指向同一个 worker），**不要**把它和嵌套目录同时加载。
 
 4. **接入 DSH**
 
-   把 `dsh-agent-bridge/` 作为 bundle 装进 DSH profile（`dsh plugin --profile <name> add <path>` 或写入 profile `package.json` 的 dependencies + bundles），重启 DSH 让 26 个 `browser_*` 工具注册生效。
+   把 `dsh-agent-bridge/` 作为 bundle 装进 DSH profile（`dsh plugin --profile <name> add <path>` 或写入 profile `package.json` 的 dependencies + bundles），重启 DSH 让 31 个 `browser_*` 工具注册生效。
 
 ---
 
@@ -107,8 +123,9 @@ relay 与 DSH 插件都会按下列顺序找第一个可读的 `bridge-token.txt
 1. `$DSH_AGENT_BRIDGE_TOKEN_FILE` 指向的文件
 2. 包根目录 `bridge-token.txt`
 3. 包内 `chrome-cdp/agent-bridge/bridge-token.txt`（整包部署）
-4. `$XDG_CONFIG_HOME`（缺省 `~/.config`）`/dsh-agent-bridge/bridge-token.txt`
-5. `%LOCALAPPDATA%\dsh-agent-bridge\bridge-token.txt`（仅 Windows）
+4. 同级上级 `../chrome-cdp/agent-bridge/bridge-token.txt`（源码直连）
+5. `$XDG_CONFIG_HOME`（缺省 `~/.config`）`/dsh-agent-bridge/bridge-token.txt`
+6. `%LOCALAPPDATA%\dsh-agent-bridge\bridge-token.txt`（仅 Windows）
 
 扩展侧从自己的 `chrome.runtime.getURL()` 读 `bridge-token.txt`，随扩展目录分发。
 
@@ -120,36 +137,34 @@ relay 与 DSH 插件都会按下列顺序找第一个可读的 `bridge-token.txt
 - `/cmd`、`/poll`、`/result` 全部要求 `Authorization: Bearer <token>`（常量时间比较）。
 - `/poll`、`/result` 若带 `Origin`，必须是 `chrome-extension://[a-p]{32}`；Chromium 在 host-permission 请求里可能省略 `Origin`，服务端允许缺省。
 - `/cmd` 拒绝任何浏览器 `Origin` 头——网页无法直接驱动 bridge。
-- CORS 仅对扩展 Origin 回显，不再是 `*`。请求体上限 32 MB（满足全页高 DPI 截图回传）。
+- CORS 仅对扩展 Origin 回显，不再是 `*`。请求体上限 32 MB（满足全页高 DPI 截图回传），待执行队列上限 256 条，超限返回 503。
 - 扩展用 `chrome.debugger`（等价 CDP）操作真实标签页；`cookies` 只回域名/名称/长度，**不返回 cookie 值**；快照省略密码框的值。
 
 ---
 
-## 工具一览（26 个）
+## 工具一览（31 个）
 
 | 类别 | 工具 |
 | --- | --- |
-| 标签页 | `browser_tabs` `browser_open` `browser_close` `browser_activate` `browser_goto` `browser_reload` |
-| 读取 | `browser_text` `browser_html` `browser_eval` `browser_snapshot`（含 `diff`）`browser_frames` |
-| 交互 | `browser_click` `browser_click_at` `browser_type` `browser_key` `browser_scroll` `browser_select_option` `browser_check` `browser_hover` `browser_context_click` `browser_upload` `browser_drag` |
-| 等待 | `browser_wait_for`（selector / text / url / expression，多条件 AND，页面内轮询） |
-| 采集 | `browser_shot`（全页 / `clip` 区域或单元素） `browser_cookies` |
-| 批量 | `browser_batch`（一次调用顺序执行多步，失败即停并回报已完成的步数） |
-| 维护 | `browser_ping` `browser_detach` |
+| 标签页 | `browser_tabs` `browser_open` `browser_close` `browser_activate` `browser_goto`（支持 `waitUntil`） `browser_reload`（支持 `waitUntil`） |
+| 读取 | `browser_text` `browser_html` `browser_eval` `browser_snapshot`（含 `diff`、Shadow DOM 穿透） `browser_frames` |
+| 交互 | `browser_click` `browser_click_at` `browser_type` `browser_key`（含 `modifiers` 组合键） `browser_scroll` `browser_select_option` `browser_check` `browser_hover` `browser_context_click` `browser_upload` `browser_drag` |
+| 等待与弹窗 | `browser_wait_for`（selector 含 Shadow DOM / text / url / expression，支持 iframe） `browser_dialog`（处理 alert/confirm/prompt/beforeunload 及自动策略） |
+| 采集与诊断 | `browser_shot`（全页 / `clip` 区域或单元素） `browser_cookies` `browser_console` `browser_network` |
+| 批量 | `browser_batch`（单次中继往返顺序执行多步，失败即停并回报具体错误） |
+| 维护 | `browser_ping`（relay 与扩展端到端连通性及 RTT 自检） `browser_detach` |
 
-`browser_close` 需要 `confirm: true`；`browser_snapshot` 的 `text: true` 会附标题、标签与表头上下文；支持 DOM 操作与定位的工具（`snapshot`、`click`、`type`、`select_option`、`check`、`hover`、`context_click`、`upload`、`drag`、`eval`、`batch`）均支持 `ref`（来自 snapshot）或 `selector`，并可通过 `frameId`/`frameUrl`/`frameIndex` 深入操作跨域 iframe。
+`browser_close` 需要 `confirm: true`；`browser_snapshot` 的 `text: true` 会附标题、标签与表头上下文；支持 DOM 操作与定位的工具（`snapshot`、`text`、`html`、`wait_for`、`click`、`type`、`select_option`、`check`、`hover`、`context_click`、`upload`、`drag`、`eval`、`batch`）均支持 `frameId`/`frameUrl`/`frameIndex` 深入操作跨域 iframe。
 
 ---
 
 ## 卸载
 
-1. `chrome://extensions` 移除 DSH Agent Bridge。
-2. 停 relay：Windows 结束监听 `127.0.0.1:9231` 的 `pythonw.exe` 进程；macOS `launchctl bootout gui/$(id -u)/com.dsh.agent-bridge`；Linux `systemctl --user disable --now dsh-agent-bridge`。
-3. 删除自启项与安装目录。
-4. 从 DSH profile 移除 `dsh-agent-bridge` bundle。
+- **macOS / Linux**：直接运行 `./install/install-unix.sh --uninstall`，再在 `chrome://extensions` 移除扩展并从 DSH profile 移除 bundle。
+- **Windows**：结束监听 `127.0.0.1:9231` 的 `pythonw.exe` 进程，删除 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\agent-bridge.vbs` 与安装目录，并在 `chrome://extensions` 移除扩展。
 
 ---
 
 ## 依赖说明
 
-`@deepseek-ai/dsh-tools` 与 `@deepseek-ai/schemastery` 是 peer 依赖，由 DSH 宿主提供，仓库内不 vendoring。因此本包不能在普通 Node 进程中直接 `import`；用 DSH 加载，或用 `node --check` 做语法校验。
+`@deepseek-ai/dsh-tools` 与 `@deepseek-ai/schemastery` 是 peer 依赖，由 DSH 宿主提供，仓库内不 vendoring。因此本包不能在普通 Node 进程中直接 `import`；用 DSH 加载，或运行 `node scripts/check.mjs` 做语法、Schema 与本地中继集成验证。

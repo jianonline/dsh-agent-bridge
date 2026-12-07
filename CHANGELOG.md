@@ -2,6 +2,23 @@
 
 All notable changes to **dsh-agent-bridge** are documented in this file.
 
+## [1.1.0] - 2026-12-06
+
+### Fixed
+- **Head-of-line blocking & JS dialog deadlock (`background.js`)**: Converted `pollLoop` from strictly serial execution to bounded concurrent dispatch (`MAX_INFLIGHT = 16`) with per-tab command queues and immediate concurrent bypass for control/diagnostic actions (`dialog`, `tabs`, `ping`, `detach`, `console`, `network`). A blocked `click`/`eval` waiting on `alert()` can now be unblocked immediately via `browser_dialog`, and a long `wait_for` on one tab no longer stalls other tabs.
+- **Cross-frame support for `wait_for`, `text`, and `html` (`background.js`, `lib/index.js`)**: Added `resolveFrame`/`evaluateIn` and `FRAME_PARAMS` to `browser_wait_for`, `browser_text`, and `browser_html`, plus open Shadow DOM piercing for `browser_wait_for` CSS selectors.
+- **Zero-size click target guard (`background.js`)**: `targetExpr` now rejects elements with `width <= 0 || height <= 0` instead of clicking viewport `(0, 0)`.
+- **Navigation `waitUntil` race condition (`background.js`)**: `waitForTabComplete` now tracks `loading -> complete` transitions and checks expected URL before accepting an already-`complete` tab status, preventing premature false-positive returns.
+- **Relay queue bound & internal field leak (`server.py`)**: Bounded `_pending` to `MAX_PENDING_COMMANDS = 256` (returning `503` when full) and stripped internal `_ts` timestamps before serializing `/cmd` and `/result` responses.
+
+### Added
+- **Enhanced macOS & Unix installer (`install/install-unix.sh`, `start-bridge.sh`, `INSTALL.md`)**:
+  - Auto-discovers Python 3.8+ across Apple Silicon Homebrew (`/opt/homebrew/bin/python3`), Intel Homebrew (`/usr/local/bin/python3`), python.org Framework, pyenv/asdf, and `DSH_AGENT_BRIDGE_PYTHON`.
+  - Generates macOS `launchd` plists via Python `plistlib` (XML-safe for spaces, Chinese, and special characters in paths), ensures `~/Library/Logs` exists, sets `PYTHONUNBUFFERED=1`/`LC_ALL`, and enables `KeepAlive: { SuccessfulExit: false }` for automatic crash recovery.
+  - Added `--status`, `--uninstall`, `--dsh-profile <name>`, and `--open-ext` flags.
+- **End-to-end connectivity check (`browser_ping`)**: Registered `browser_ping` (31 tools total) to report relay version, deployment, extension connectivity, and end-to-end RTT.
+- **Expanded integration tests (`scripts/check.mjs`)**: Added assertions for `_ts` field stripping, concurrent out-of-order command/result matching, and `install-unix.sh --help`.
+
 ## [1.0.0] - 2026-12-06
 
 ### Fixed

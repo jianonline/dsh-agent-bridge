@@ -20,8 +20,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 PORT = int(os.environ.get("DSH_AGENT_BRIDGE_PORT") or "9231")
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 MAX_BODY_BYTES = 32 * 1024 * 1024  # 32 MB for base64 screenshots/uploads
+MAX_PENDING_COMMANDS = 256
 EXTENSION_ONLINE_WINDOW_SECS = 30.0
 _HERE = Path(__file__).resolve().parent
 
@@ -88,7 +89,7 @@ def _load_token():
 
 TOKEN = _load_token()
 _EXTENSION_ORIGIN = re.compile(r"^chrome-extension://[a-p]{32}$")
-_pending = queue.Queue()
+_pending = queue.Queue(maxsize=MAX_PENDING_COMMANDS)
 _results = {}
 _cond = threading.Condition()
 _stats_lock = threading.Lock()
@@ -221,6 +222,8 @@ class Handler(BaseHTTPRequestHandler):
                 while cid not in _results and time.time() < deadline:
                     _cond.wait(0.2)
                 res = _results.pop(cid, None)
+            if res is not None:
+                res.pop("_ts", None)
             return self._json(res or {"ok": False, "error": "timeout waiting for extension"})
         return self._json({"ok": False, "error": "not found"}, 404)
 
@@ -243,7 +246,13 @@ class Handler(BaseHTTPRequestHandler):
                 "action": payload.get("action"),
                 "params": payload.get("params") or {},
             }
-            _pending.put((deadline, cmd))
+            try:
+                _pending.put_nowait((deadline, cmd))
+            except queue.Full:
+                return self._json({
+                    "ok": False,
+                    "error": "relay command queue is full (is the Chrome extension running?)",
+                }, 503)
             with _cond:
                 while cid not in _results and time.time() < deadline:
                     _cond.wait(0.2)
@@ -253,6 +262,7 @@ class Handler(BaseHTTPRequestHandler):
                     "ok": False,
                     "error": "no response from extension (loaded? enabled? bridge reachable?)",
                 })
+            res.pop("_ts", None)
             return self._json(res)
         if u.path == "/result":
             cid = payload.get("id")

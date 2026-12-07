@@ -86,6 +86,7 @@ if (hasBash) {
       runCheck(`Shell syntax (${shFile})`, "bash", ["-n", shFile]);
     }
   }
+  runCheck("Installer CLI help (install-unix.sh --help)", "bash", ["install/install-unix.sh", "--help"]);
 } else {
   console.log("SKIP Shell syntax (bash not found in PATH)");
 }
@@ -274,8 +275,37 @@ async function runRelayIntegrationTests() {
     const cmdResult = await cmdPromise;
     assert.equal(cmdResult.ok, true);
     assert.equal(cmdResult.data.pong, true);
+    assert.equal("_ts" in cmdResult, false, "internal _ts field must not leak into /cmd response");
 
-    // 6e. Expired orphan command is discarded by /poll and never executed late
+    // 6e. Concurrent commands can be answered out of order and matched by id
+    const cmdA = fetch(`${base}/cmd`, {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "ping", params: { seq: "A" }, wait: 5 }),
+    }).then((r) => r.json());
+    const cmdB = fetch(`${base}/cmd`, {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "ping", params: { seq: "B" }, wait: 5 }),
+    }).then((r) => r.json());
+
+    const poll1 = await (await fetch(`${base}/poll?wait=2`, { headers: auth })).json();
+    const poll2 = await (await fetch(`${base}/poll?wait=2`, { headers: auth })).json();
+    await fetch(`${base}/result`, {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "application/json" },
+      body: JSON.stringify({ id: poll2.id, ok: true, data: { seq: poll2.params.seq } }),
+    });
+    await fetch(`${base}/result`, {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "application/json" },
+      body: JSON.stringify({ id: poll1.id, ok: true, data: { seq: poll1.params.seq } }),
+    });
+    const [resA, resB] = await Promise.all([cmdA, cmdB]);
+    assert.equal(resA.data.seq, "A");
+    assert.equal(resB.data.seq, "B");
+
+    // 6f. Expired orphan command is discarded by /poll and never executed late
     const expiredCmd = await (
       await fetch(`${base}/cmd`, {
         method: "POST",
@@ -291,7 +321,7 @@ async function runRelayIntegrationTests() {
     const h3 = await (await fetch(`${base}/health`)).json();
     assert.ok(h3.stats.expired >= 1, "expired stat should increment");
 
-    console.log("OK   Relay integration tests (auth, health, round-trip, orphan-eviction)");
+    console.log("OK   Relay integration tests (auth, health, round-trip, concurrent, orphan-eviction)");
   } catch (err) {
     errors.push(`FAIL Relay integration tests:\n${err.stack || err.message || err}`);
   } finally {

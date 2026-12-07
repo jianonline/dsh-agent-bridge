@@ -340,6 +340,7 @@ export function apply(ctx, config) {
       "read a page the user already has open — including pages behind their login.",
     parameters: {
       ...TAB_PARAMS,
+      ...FRAME_PARAMS,
       maxChars: {
         type: "integer",
         description: `Character cap for the returned text. Defaults to ${DEFAULT_TEXT_MAX}.`,
@@ -358,7 +359,7 @@ export function apply(ctx, config) {
       ],
     },
     execute: async (args) => {
-      const data = await callBridge(endpoint, "text", tabSelector(args), timeoutMs);
+      const data = await callBridge(endpoint, "text", { ...tabSelector(args), ...frameSelector(args) }, timeoutMs);
       const cap = Number.isInteger(args.maxChars) && args.maxChars > 0 ? args.maxChars : DEFAULT_TEXT_MAX;
       const { text, truncated } = clip(data.value, cap);
       return { tabId: data.tabId, chars: String(data.value ?? "").length, truncated, text };
@@ -814,9 +815,10 @@ export function apply(ctx, config) {
       "matches. When multiple conditions are supplied, all must match. Returns met:false on timeout.",
     parameters: {
       ...TAB_PARAMS,
+      ...FRAME_PARAMS,
       selector: {
         type: "string",
-        description: "CSS selector that must resolve to an element.",
+        description: "CSS selector that must resolve to an element (pierces open Shadow DOM).",
       },
       text: {
         type: "string",
@@ -855,7 +857,7 @@ export function apply(ctx, config) {
       if (args.expression) checks.push("expression");
       if (!checks.length) throw new Error("browser_wait_for needs selector, text, url, or expression");
       const budget = Number.isInteger(args.timeoutMs) && args.timeoutMs > 0 ? args.timeoutMs : DEFAULT_WAIT_MS;
-      const params = { ...tabSelector(args), timeoutMs: budget };
+      const params = { ...tabSelector(args), ...frameSelector(args), timeoutMs: budget };
       if (args.selector !== undefined) params.selector = args.selector;
       if (args.text !== undefined) params.text = args.text;
       if (args.url !== undefined) params.url = args.url;
@@ -872,9 +874,10 @@ export function apply(ctx, config) {
 
   const htmlTool = defineTool({
     name: "browser_html",
-    description: "Read the rendered HTML of a Chrome tab. The result is capped; use this when page structure matters.",
+    description: "Read the rendered HTML of a Chrome tab (or an iframe when frameId/frameUrl/frameIndex is set). The result is capped; use this when page structure matters.",
     parameters: {
       ...TAB_PARAMS,
+      ...FRAME_PARAMS,
       maxChars: { type: "integer", description: "Character cap. Defaults to 20000." },
     },
     output: {
@@ -886,7 +889,7 @@ export function apply(ctx, config) {
     },
     execute: async (args) => {
       const cap = Number.isInteger(args.maxChars) && args.maxChars > 0 ? args.maxChars : DEFAULT_TEXT_MAX;
-      const data = await callBridge(endpoint, "html", { ...tabSelector(args), max: cap }, timeoutMs);
+      const data = await callBridge(endpoint, "html", { ...tabSelector(args), ...frameSelector(args), max: cap }, timeoutMs);
       const { text, truncated } = clip(data.value, cap);
       return { tabId: data.tabId, chars: String(data.value ?? "").length, truncated, html: text };
     },
@@ -1534,6 +1537,37 @@ export function apply(ctx, config) {
     }),
   });
 
+  const pingTool = defineTool({
+    name: "browser_ping",
+    description:
+      "Check end-to-end health of the local relay and Chrome extension, reporting relay version, deployment, extension connectivity, and round-trip latency.",
+    parameters: {},
+    output: {
+      schema: { type: "object", additionalProperties: true },
+      render: (_args, value) => [{
+        type: "text",
+        text:
+          `Relay ${value.relayVersion || "unknown"} (${value.deployment || "unknown"}) at ${value.endpoint} · ` +
+          `extension: ${value.extensionConnected ? "connected" : "disconnected"} · ` +
+          `RTT: ${value.rttMs}ms.`,
+      }],
+    },
+    execute: async () => {
+      const started = Date.now();
+      const health = await probeHealth(endpoint);
+      const pong = await callBridge(endpoint, "ping", {}, Math.min(timeoutMs, 10000));
+      return {
+        endpoint,
+        relayVersion: health ? health.version : null,
+        deployment: health ? health.deployment : null,
+        extensionConnected: health ? health.extensionConnected === true : true,
+        pong: pong && pong.pong === true,
+        rttMs: Date.now() - started,
+      };
+    },
+    presentCall: () => ({ card: "generic", title: "Ping browser bridge", kind: "other" }),
+  });
+
   ctx.tools.register(tabsTool);
   ctx.tools.register(snapshotTool);
   ctx.tools.register(textTool);
@@ -1564,4 +1598,5 @@ export function apply(ctx, config) {
   ctx.tools.register(consoleTool);
   ctx.tools.register(networkTool);
   ctx.tools.register(detachTool);
+  ctx.tools.register(pingTool);
 }
