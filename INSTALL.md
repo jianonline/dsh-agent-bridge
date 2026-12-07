@@ -1,6 +1,6 @@
 # DSH Agent Bridge — 安装与使用说明
 
-版本：DSH bundle `1.1.0` / Chrome extension `1.5.0` / relay `1.1.0`
+版本：DSH bundle `1.2.0` / Chrome extension `1.6.0` / relay `1.2.0`
 
 本仓库保存完整的 DSH Agent Bridge：DSH 工具插件、本地 command relay、Chrome MV3 扩展与启动/安装脚本。
 仓库是私有的，**鉴权 token 不入库**——每台机器安装时自行生成。
@@ -112,7 +112,7 @@ powershell -ExecutionPolicy Bypass -File install\install-windows.ps1 -NoStart
 
 4. **接入 DSH**
 
-   把 `dsh-agent-bridge/` 作为 bundle 装进 DSH profile（`dsh plugin --profile <name> add <path>` 或写入 profile `package.json` 的 dependencies + bundles），重启 DSH 让 31 个 `browser_*` 工具注册生效。
+   把 `dsh-agent-bridge/` 作为 bundle 装进 DSH profile（`dsh plugin --profile <name> add <path>` 或写入 profile `package.json` 的 dependencies + bundles），重启 DSH 让 32 个 `browser_*` 工具注册生效。
 
 ---
 
@@ -142,15 +142,15 @@ relay 与 DSH 插件都会按下列顺序找第一个可读的 `bridge-token.txt
 
 ---
 
-## 工具一览（31 个）
+## 工具一览（32 个）
 
 | 类别 | 工具 |
 | --- | --- |
-| 标签页 | `browser_tabs` `browser_open` `browser_close` `browser_activate` `browser_goto`（支持 `waitUntil`） `browser_reload`（支持 `waitUntil`） |
+| 标签页 | `browser_tabs` `browser_open`（支持 `waitUntil`） `browser_close` `browser_activate` `browser_goto`（支持 `waitUntil`） `browser_reload`（支持 `waitUntil`） `browser_history`（前进/后退） |
 | 读取 | `browser_text` `browser_html` `browser_eval` `browser_snapshot`（含 `diff`、Shadow DOM 穿透） `browser_frames` |
-| 交互 | `browser_click` `browser_click_at` `browser_type` `browser_key`（含 `modifiers` 组合键） `browser_scroll` `browser_select_option` `browser_check` `browser_hover` `browser_context_click` `browser_upload` `browser_drag` |
+| 交互 | `browser_click`（含双击/组合键） `browser_click_at`（含双击/组合键） `browser_type`（支持 `clear: false` 追加） `browser_key`（含 `modifiers` 组合键） `browser_scroll` `browser_select_option` `browser_check` `browser_hover` `browser_context_click` `browser_upload` `browser_drag` |
 | 等待与弹窗 | `browser_wait_for`（selector 含 Shadow DOM / text / url / expression，支持 iframe） `browser_dialog`（处理 alert/confirm/prompt/beforeunload 及自动策略） |
-| 采集与诊断 | `browser_shot`（全页 / `clip` 区域或单元素） `browser_cookies` `browser_console` `browser_network` |
+| 采集与诊断 | `browser_shot`（全页 / `clip` / PNG·JPEG·WebP） `browser_cookies` `browser_console` `browser_network` |
 | 批量 | `browser_batch`（单次中继往返顺序执行多步，失败即停并回报具体错误） |
 | 维护 | `browser_ping`（relay 与扩展端到端连通性及 RTT 自检） `browser_detach` |
 

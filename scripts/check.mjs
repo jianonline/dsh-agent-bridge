@@ -244,13 +244,19 @@ async function runRelayIntegrationTests() {
     const unauth = await fetch(`${base}/poll?wait=0.2`);
     assert.equal(unauth.status, 401);
 
-    // 6c. /poll and /result clamp invalid/out-of-range wait safely & flip extensionConnected to true
+    // 6c. /poll and /result clamp invalid/out-of-range wait safely & track activePolls / extensionConnected
     const clampedResult = await (await fetch(`${base}/result?id=missing&wait=-5`, { headers: auth })).json();
     assert.equal(clampedResult.ok, false);
-    const emptyPoll = await (await fetch(`${base}/poll?wait=-10`, { headers: auth })).json();
+    const activePollPromise = fetch(`${base}/poll?wait=0.5`, { headers: auth }).then((r) => r.json());
+    await new Promise((r) => setTimeout(r, 100));
+    const hActive = await (await fetch(`${base}/health`)).json();
+    assert.equal(hActive.extensionConnected, true);
+    assert.ok(hActive.activePolls >= 1, "activePolls should be >= 1 during in-flight /poll");
+    const emptyPoll = await activePollPromise;
     assert.equal(emptyPoll.none, true);
     const h2 = await (await fetch(`${base}/health`)).json();
     assert.equal(h2.extensionConnected, true);
+    assert.equal(h2.activePolls, 0);
 
     // 6d. Command round-trip: POST /cmd -> GET /poll -> POST /result -> POST /cmd resolves
     const cmdPromise = fetch(`${base}/cmd`, {

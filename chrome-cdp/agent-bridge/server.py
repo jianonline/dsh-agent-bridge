@@ -20,7 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 PORT = int(os.environ.get("DSH_AGENT_BRIDGE_PORT") or "9231")
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 MAX_BODY_BYTES = 32 * 1024 * 1024  # 32 MB for base64 screenshots/uploads
 MAX_PENDING_COMMANDS = 256
 EXTENSION_ONLINE_WINDOW_SECS = 30.0
@@ -94,6 +94,7 @@ _results = {}
 _cond = threading.Condition()
 _stats_lock = threading.Lock()
 _stats = {"polls": 0, "cmds": 0, "expired": 0, "last_poll": 0}
+_active_polls = 0
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -169,6 +170,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
+        global _active_polls
         u = urlparse(self.path)
         q = parse_qs(u.query)
         if u.path == "/health":
@@ -178,8 +180,9 @@ class Handler(BaseHTTPRequestHandler):
             now = time.time()
             with _stats_lock:
                 stats_snap = dict(_stats)
+                active_polls = _active_polls
             last_poll = stats_snap.get("last_poll", 0)
-            ext_connected = bool(last_poll and (now - last_poll) < EXTENSION_ONLINE_WINDOW_SECS)
+            ext_connected = bool(active_polls > 0 or (last_poll and (now - last_poll) < EXTENSION_ONLINE_WINDOW_SECS))
             return self._json({
                 "ok": True,
                 "version": VERSION,
@@ -187,6 +190,7 @@ class Handler(BaseHTTPRequestHandler):
                 "serverDir": str(Path(__file__).resolve().parent),
                 "ts": now,
                 "extensionConnected": ext_connected,
+                "activePolls": active_polls,
                 "stats": stats_snap,
             })
         if u.path == "/poll":
@@ -195,23 +199,29 @@ class Handler(BaseHTTPRequestHandler):
             with _stats_lock:
                 _stats["polls"] += 1
                 _stats["last_poll"] = time.time()
+                _active_polls += 1
             wait = _parse_wait((q.get("wait") or ["20"])[0], 20.0, 0.1, 60.0)
             poll_deadline = time.time() + wait
-            while True:
-                remaining = poll_deadline - time.time()
-                if remaining <= 0:
-                    return self._json({"none": True})
-                try:
-                    cmd_deadline, cmd = _pending.get(timeout=remaining)
-                except queue.Empty:
-                    return self._json({"none": True})
-                if time.time() > cmd_deadline:
+            try:
+                while True:
+                    remaining = poll_deadline - time.time()
+                    if remaining <= 0:
+                        return self._json({"none": True})
+                    try:
+                        cmd_deadline, cmd = _pending.get(timeout=remaining)
+                    except queue.Empty:
+                        return self._json({"none": True})
+                    if time.time() > cmd_deadline:
+                        with _stats_lock:
+                            _stats["expired"] += 1
+                        continue
                     with _stats_lock:
-                        _stats["expired"] += 1
-                    continue
+                        _stats["cmds"] += 1
+                    return self._json(cmd)
+            finally:
                 with _stats_lock:
-                    _stats["cmds"] += 1
-                return self._json(cmd)
+                    _active_polls = max(0, _active_polls - 1)
+                    _stats["last_poll"] = time.time()
         if u.path == "/result":
             if not self._authorized(u.path):
                 return

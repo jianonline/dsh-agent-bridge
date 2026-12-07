@@ -2,6 +2,21 @@
 
 All notable changes to **dsh-agent-bridge** are documented in this file.
 
+## [1.2.0] - 2026-12-06
+
+### Fixed
+- **Per-tab command serialization race (`background.js`)**: `dispatchCommand` now resolves the concrete target `tabId` via `pickTab` before selecting the per-tab queue key, preventing concurrent out-of-order execution when one command targets `"active"`/`match` and another targets explicit `tabId` for the same tab.
+- **Consistent Shadow DOM CSS selector piercing (`background.js`)**: Unified open Shadow DOM traversal (`__qDeep`) across `click`, `hover`, `contextClick`, `type`, `select`, `check`, `upload`, `shot(clip.selector)`, and `waitFor` so selectors found by `browser_snapshot` or `browser_wait_for` work everywhere.
+- **Accurate `extensionConnected` during long polls (`server.py`)**: Tracked in-flight `_active_polls` (and exposed `activePolls` in `/health`) so `/health` never falsely reports the extension offline while a long-poll (`wait > 30s`) is actively waiting.
+- **`browser_cookies` tab targeting (`lib/index.js`)**: Exposed `tabId` / `match` parameters on `browser_cookies` and forwarded them to the extension.
+
+### Added
+- **Native session history navigation (`browser_history`)**: Added `browser_history` (`direction: "back" | "forward"`, optional `waitUntil: "load"`) backed by `chrome.tabs.goBack`/`goForward` (32 tools total).
+- **Double-click & modifier-click (`browser_click`, `browser_click_at`, `browser_batch`)**: Added `clickCount: 2` and `modifiers` (`ctrl`/`meta`/`alt`/`shift`) support.
+- **Append-mode typing (`browser_type`, `browser_batch`)**: Added `clear: false` option to place the caret at the end and append without erasing existing input content.
+- **Tab load waiting on `browser_open`**: Added optional `waitUntil: "load"` and `timeoutMs` to `browser_open`.
+- **Screenshot format & compression (`browser_shot`)**: Added optional `format` (`"png"` | `"jpeg"` | `"webp"`) and `quality` (1–100) for compact full-page captures.
+
 ## [1.1.0] - 2026-12-06
 
 ### Fixed

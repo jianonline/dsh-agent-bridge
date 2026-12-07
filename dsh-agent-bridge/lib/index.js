@@ -495,7 +495,7 @@ export function apply(ctx, config) {
   const clickTool = defineTool({
     name: "browser_click",
     description:
-      "Click an element in a Chrome tab — by `ref` from browser_snapshot (preferred) or by CSS `selector`. " +
+      "Click (or double-click / modifier-click) an element in a Chrome tab — by `ref` from browser_snapshot (preferred) or by CSS `selector` (pierces open Shadow DOM). " +
       "The element is scrolled into view and the click is a real mouse press at its center, so framework " +
       "handlers and links behave normally. Refs survive re-renders; if the page navigates the ref goes stale " +
       "and you should take a new snapshot.",
@@ -508,7 +508,16 @@ export function apply(ctx, config) {
       },
       selector: {
         type: "string",
-        description: "CSS selector of the element to click, for when no ref is available.",
+        description: "CSS selector of the element to click (pierces open Shadow DOM), for when no ref is available.",
+      },
+      clickCount: {
+        type: "integer",
+        description: "Number of clicks: 1 (default) or 2 for double-click.",
+      },
+      modifiers: {
+        type: "array",
+        description: 'Optional modifier keys to hold while clicking: "ctrl", "meta", "alt", "shift" (e.g. meta+click to open in new tab).',
+        items: { type: "string" },
       },
     },
     output: {
@@ -516,7 +525,7 @@ export function apply(ctx, config) {
       render: (_args, value) => [
         {
           type: "text",
-          text: `Clicked ${value.clicked} in tab ${value.tabId} at (${value.x}, ${value.y}).`,
+          text: `${value.clickCount === 2 ? "Double-clicked" : "Clicked"} ${value.clicked} in tab ${value.tabId} at (${value.x}, ${value.y}).`,
         },
       ],
     },
@@ -524,15 +533,17 @@ export function apply(ctx, config) {
       const params = { ...tabSelector(args), ...frameSelector(args) };
       if (args.ref !== undefined) params.ref = args.ref;
       if (args.selector !== undefined) params.selector = args.selector;
+      if (args.clickCount === 2) params.clickCount = 2;
+      if (args.modifiers !== undefined) params.modifiers = resolveModifiers(args.modifiers);
       if (params.ref === undefined && !params.selector) {
         throw new Error("browser_click needs `ref` (from browser_snapshot) or `selector`");
       }
       const data = await callBridge(endpoint, "click", params, timeoutMs);
-      return { tabId: data.tabId, clicked: data.clicked, x: data.x, y: data.y };
+      return { tabId: data.tabId, clicked: data.clicked, clickCount: data.clickCount || 1, x: data.x, y: data.y };
     },
     presentCall: (args) => ({
       card: "generic",
-      title: args.ref !== undefined ? `Click ref ${args.ref}` : `Click ${args.selector}`,
+      title: `${args.clickCount === 2 ? "Double-click" : "Click"} ${args.ref !== undefined ? `ref ${args.ref}` : args.selector}`,
       kind: "other",
     }),
   });
@@ -540,8 +551,8 @@ export function apply(ctx, config) {
   const typeTool = defineTool({
     name: "browser_type",
     description:
-      "Type text into a Chrome tab. With a `ref` (from browser_snapshot) or a `selector` the element is " +
-      "focused and its current text selected first; without either, text goes to the element that already has " +
+      "Type text into a Chrome tab. With a `ref` (from browser_snapshot) or a `selector` (pierces open Shadow DOM) the element is " +
+      "focused and its current text selected first (set clear: false to append instead of replacing); without either, text goes to the element that already has " +
       "focus. Passing an empty string \"\" clears the selected text. Uses a real insertText, so IME-free typing lands exactly as typed.",
     parameters: {
       ...TAB_PARAMS,
@@ -551,13 +562,17 @@ export function apply(ctx, config) {
         required: true,
         description: "The text to insert (pass \"\" to clear the field).",
       },
+      clear: {
+        type: "boolean",
+        description: "Select and replace existing text before typing. Defaults to true; pass false to append at the end.",
+      },
       ref: {
         type: "integer",
         description: "Element ref from browser_snapshot. Preferred over selector.",
       },
       selector: {
         type: "string",
-        description: "CSS selector of the input to focus before typing.",
+        description: "CSS selector of the input to focus before typing (pierces open Shadow DOM).",
       },
     },
     output: {
@@ -574,6 +589,7 @@ export function apply(ctx, config) {
     },
     execute: async (args) => {
       const params = { ...tabSelector(args), ...frameSelector(args), text: args.text };
+      if (args.clear === false) params.clear = false;
       if (args.ref !== undefined) params.ref = args.ref;
       if (args.selector !== undefined) params.selector = args.selector;
       const data = await callBridge(endpoint, "type", params, timeoutMs);
@@ -589,7 +605,7 @@ export function apply(ctx, config) {
   const shotTool = defineTool({
     name: "browser_shot",
     description:
-      "Screenshot a Chrome tab and save it as a PNG on disk; returns the file path so it can be shown " +
+      "Screenshot a Chrome tab and save it on disk (PNG by default, or JPEG/WebP for smaller full-page captures); returns the file path so it can be shown " +
       "or read back. Use full: true for the whole scrollable page, or clip to capture just one rectangle " +
       "or one element instead of the whole viewport.",
     parameters: {
@@ -598,11 +614,19 @@ export function apply(ctx, config) {
         type: "boolean",
         description: "Capture beyond the viewport (whole page). Defaults to false.",
       },
+      format: {
+        type: "string",
+        description: 'Image format: "png" (default), "jpeg", or "webp".',
+      },
+      quality: {
+        type: "integer",
+        description: "Compression quality (1-100) for jpeg/webp. Ignored for png.",
+      },
       clip: {
         type: "object",
         description:
           "Capture only this region. Give {x, y, width, height} in CSS pixels, or {selector} to clip to an " +
-          "element. Optional scale (1 = CSS pixels, 2 = retina).",
+          "element (pierces open Shadow DOM). Optional scale (1 = CSS pixels, 2 = retina).",
         properties: {
           x: { type: "number" },
           y: { type: "number" },
@@ -633,12 +657,16 @@ export function apply(ctx, config) {
       ],
     },
     execute: async (args) => {
-      const params = { ...tabSelector(args), full: args.full === true };
+      const rawFmt = String(args.format || "png").toLowerCase();
+      const format = rawFmt === "jpg" ? "jpeg" : (rawFmt === "jpeg" || rawFmt === "webp" ? rawFmt : "png");
+      const ext = format === "jpeg" ? "jpg" : format;
+      const params = { ...tabSelector(args), full: args.full === true, format };
+      if (format !== "png" && Number.isFinite(args.quality)) params.quality = args.quality;
       if (args.clip && typeof args.clip === "object") params.clip = args.clip;
       const data = await callBridge(endpoint, "shot", params, timeoutMs);
       const dir = args.path ? resolve(args.path) : join(process.cwd(), ".agent-bridge");
       await mkdir(dir, { recursive: true });
-      const file = join(dir, `shot-${Date.now()}-${randomUUID().slice(0, 8)}.png`);
+      const file = join(dir, `shot-${Date.now()}-${randomUUID().slice(0, 8)}.${ext}`);
       const bytes = Buffer.from(String(data.data || ""), "base64");
       await writeFile(file, bytes);
       return {
@@ -782,28 +810,47 @@ export function apply(ctx, config) {
     name: "browser_open",
     description:
       "Open a NEW tab in Chrome and return its tab id. Prefer browser_goto when the user already has the " +
-      "site open; use this to start a separate task without disturbing the tab they are reading.",
+      "site open; pass waitUntil: \"load\" to wait until the new tab finishes loading.",
     parameters: {
       url: { type: "string", required: true, description: "Absolute URL to open." },
       active: {
         type: "boolean",
         description: "Bring the new tab to the front. Defaults to true; pass false to work in the background.",
       },
+      waitUntil: {
+        type: "string",
+        description: 'Optional: pass "load" to wait until the new tab reaches complete status.',
+      },
+      timeoutMs: {
+        type: "integer",
+        description: `Wait timeout in ms when waitUntil is set. Defaults to ${DEFAULT_WAIT_MS}ms.`,
+      },
     },
     output: {
       schema: { type: "object", additionalProperties: true },
       render: (_args, value) => [
-        { type: "text", text: `Opened tab ${value.id}: ${value.url}` },
+        {
+          type: "text",
+          text:
+            value.loaded === true
+              ? `Opened and loaded tab ${value.id}: ${value.url}`
+              : value.loaded === false
+                ? `Opened tab ${value.id}: ${value.url} (load timed out)`
+                : `Opened tab ${value.id}: ${value.url}`,
+        },
       ],
     },
     execute: async (args) => {
-      const data = await callBridge(
-        endpoint,
-        "open",
-        { url: args.url, active: args.active !== false },
-        timeoutMs,
-      );
-      return { id: data.id, url: data.url };
+      const params = { url: args.url, active: args.active !== false };
+      let budget = timeoutMs;
+      if (args.waitUntil) {
+        params.waitUntil = args.waitUntil;
+        const waitMs = Number.isInteger(args.timeoutMs) && args.timeoutMs > 0 ? args.timeoutMs : DEFAULT_WAIT_MS;
+        params.timeoutMs = waitMs;
+        budget = Math.max(timeoutMs, waitMs + 5000);
+      }
+      const data = await callBridge(endpoint, "open", params, budget);
+      return { id: data.id, url: data.url, ...(data.loaded !== undefined ? { loaded: data.loaded } : {}) };
     },
     presentCall: (args) => ({ card: "generic", title: `Open ${args.url}`, kind: "other" }),
   });
@@ -1050,19 +1097,28 @@ export function apply(ctx, config) {
 
   const clickAtTool = defineTool({
     name: "browser_click_at",
-    description: "Click a point in the visible viewport using CSS-pixel coordinates, for controls that have no DOM ref. Use browser_shot metadata to map screenshot pixels; full-page images need scrolling first.",
+    description: "Click (or double-click / modifier-click) a point in the visible viewport using CSS-pixel coordinates, for controls that have no DOM ref. Use browser_shot metadata to map screenshot pixels; full-page images need scrolling first.",
     parameters: {
       ...TAB_PARAMS,
       x: { type: "number", required: true, description: "Viewport x coordinate in CSS pixels." },
       y: { type: "number", required: true, description: "Viewport y coordinate in CSS pixels." },
+      clickCount: { type: "integer", description: "Number of clicks: 1 (default) or 2 for double-click." },
+      modifiers: {
+        type: "array",
+        description: 'Optional modifier keys to hold while clicking: "ctrl", "meta", "alt", "shift".',
+        items: { type: "string" },
+      },
     },
     output: {
       schema: { type: "object", additionalProperties: true },
-      render: (_args, value) => [{ type: "text", text: `Clicked viewport point (${value.x}, ${value.y}) in tab ${value.tabId}.` }],
+      render: (_args, value) => [{ type: "text", text: `${value.clickCount === 2 ? "Double-clicked" : "Clicked"} viewport point (${value.x}, ${value.y}) in tab ${value.tabId}.` }],
     },
     execute: async (args) => {
-      const data = await callBridge(endpoint, "clickAt", { ...tabSelector(args), x: args.x, y: args.y }, timeoutMs);
-      return { tabId: data.tabId, x: data.x, y: data.y, viewportWidth: data.viewportWidth, viewportHeight: data.viewportHeight };
+      const params = { ...tabSelector(args), x: args.x, y: args.y };
+      if (args.clickCount === 2) params.clickCount = 2;
+      if (args.modifiers !== undefined) params.modifiers = resolveModifiers(args.modifiers);
+      const data = await callBridge(endpoint, "clickAt", params, timeoutMs);
+      return { tabId: data.tabId, x: data.x, y: data.y, clickCount: data.clickCount || 1, viewportWidth: data.viewportWidth, viewportHeight: data.viewportHeight };
     },
     presentCall: () => ({ card: "generic", title: "Click viewport point", kind: "other" }),
   });
@@ -1074,6 +1130,7 @@ export function apply(ctx, config) {
       "returned — only the domain, name and value length — so use this to check login/session presence, not " +
       "to read secret values.",
     parameters: {
+      ...TAB_PARAMS,
       filter: {
         type: "string",
         description: "Substring matched against the cookie domain (e.g. \"github.com\").",
@@ -1095,7 +1152,7 @@ export function apply(ctx, config) {
       const data = await callBridge(
         endpoint,
         "cookies",
-        { filter: args.filter || "" },
+        { ...tabSelector(args), filter: args.filter || "" },
         timeoutMs,
       );
       return { tabId: data.tabId, total: data.total, cookies: data.cookies };
@@ -1157,6 +1214,8 @@ export function apply(ctx, config) {
           step.modifiers = modifiers;
           if (resolved.vk !== undefined) step.vk = resolved.vk;
           if (resolved.text !== undefined) step.text = resolved.text;
+        } else if ((action === "click" || action === "click_at" || action === "clickat") && step.modifiers !== undefined) {
+          step.modifiers = resolveModifiers(step.modifiers);
         } else if (action === "wait_for" || action === "waitfor") {
           const waitBudget = Number.isInteger(step.timeoutMs) && step.timeoutMs > 0 ? step.timeoutMs : DEFAULT_WAIT_MS;
           step.timeoutMs = waitBudget;
@@ -1568,6 +1627,54 @@ export function apply(ctx, config) {
     presentCall: () => ({ card: "generic", title: "Ping browser bridge", kind: "other" }),
   });
 
+  const historyTool = defineTool({
+    name: "browser_history",
+    description:
+      "Navigate back or forward in a Chrome tab's native session history (works even on error pages or cross-origin redirects). Pass waitUntil: \"load\" to wait until navigation completes.",
+    parameters: {
+      ...TAB_PARAMS,
+      direction: {
+        type: "string",
+        required: true,
+        description: 'Direction to navigate: "back" or "forward".',
+      },
+      waitUntil: {
+        type: "string",
+        description: 'Optional: pass "load" to wait until the tab reaches complete status.',
+      },
+      timeoutMs: {
+        type: "integer",
+        description: `Wait timeout in ms when waitUntil is set. Defaults to ${DEFAULT_WAIT_MS}ms.`,
+      },
+    },
+    output: {
+      schema: { type: "object", additionalProperties: true },
+      render: (_args, value) => [{
+        type: "text",
+        text:
+          `Navigated ${value.direction} in tab ${value.tabId}` +
+          (value.url ? ` → ${value.url}` : "") +
+          (value.loaded === true ? " (loaded)" : value.loaded === false ? " (load timed out)" : ""),
+      }],
+    },
+    execute: async (args) => {
+      const direction = String(args.direction || "").toLowerCase();
+      if (direction !== "back" && direction !== "forward") {
+        throw new Error("browser_history direction must be 'back' or 'forward'");
+      }
+      const params = { ...tabSelector(args), direction };
+      let budget = timeoutMs;
+      if (args.waitUntil) {
+        params.waitUntil = args.waitUntil;
+        const waitMs = Number.isInteger(args.timeoutMs) && args.timeoutMs > 0 ? args.timeoutMs : DEFAULT_WAIT_MS;
+        params.timeoutMs = waitMs;
+        budget = Math.max(timeoutMs, waitMs + 5000);
+      }
+      return callBridge(endpoint, "history", params, budget);
+    },
+    presentCall: (args) => ({ card: "generic", title: `Navigate ${args.direction}`, kind: "other" }),
+  });
+
   ctx.tools.register(tabsTool);
   ctx.tools.register(snapshotTool);
   ctx.tools.register(textTool);
@@ -1599,4 +1706,5 @@ export function apply(ctx, config) {
   ctx.tools.register(networkTool);
   ctx.tools.register(detachTool);
   ctx.tools.register(pingTool);
+  ctx.tools.register(historyTool);
 }

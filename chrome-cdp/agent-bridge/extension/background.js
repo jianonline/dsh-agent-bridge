@@ -350,6 +350,19 @@ async function evaluate(tabId, expression) {
 
 const sel = (s) => JSON.stringify(s);
 
+const QUERY_DEEP_FN = `const __qDeep = (root, selector) => {
+  if (!root || !root.querySelector) return null;
+  const direct = root.querySelector(selector);
+  if (direct) return direct;
+  for (const el of root.querySelectorAll("*")) {
+    if (el.shadowRoot) {
+      const hit = __qDeep(el.shadowRoot, selector);
+      if (hit) return hit;
+    }
+  }
+  return null;
+};`;
+
 /**
  * Flatten Page.getFrameTree into a list of frames (id, parentId, url, name).
  * Frames are needed because same-origin-only DOM access cannot reach
@@ -467,7 +480,8 @@ function targetExpr(p) {
   }
   if (p.selector) {
     return `(() => {
-      const e = document.querySelector(${sel(p.selector)});
+      ${QUERY_DEEP_FN}
+      const e = __qDeep(document, ${sel(p.selector)});
       if (!e) return null;
       e.scrollIntoView({behavior: "instant", block: "center", inline: "center"});
       const r = e.getBoundingClientRect();
@@ -491,7 +505,8 @@ function targetElementExpr(p) {
   }
   if (p.selector) {
     return `(() => {
-      const e = document.querySelector(${sel(p.selector)});
+      ${QUERY_DEEP_FN}
+      const e = __qDeep(document, ${sel(p.selector)});
       if (!e) return null;
       e.scrollIntoView({behavior: "instant", block: "center", inline: "center"});
       return e;
@@ -577,7 +592,39 @@ async function execute(cmd) {
 
     case "open": {
       const t = await tabsCreate({ url: p.url, active: p.active !== false });
-      return { id: t.id, url: t.url };
+      const wait = p.waitUntil === "load" || p.waitUntil === "complete" || p.waitUntil === true;
+      if (wait && t && t.id != null) {
+        const res = await waitForTabComplete(t.id, p.timeoutMs, p.url);
+        const updated = await tabsGet(t.id);
+        return { id: t.id, url: (updated && updated.url) || t.url || p.url, loaded: res.loaded };
+      }
+      return { id: t.id, url: t.url || p.url };
+    }
+
+    case "history": {
+      const t = await pickTab(p);
+      if (!t) throw new Error("no matching tab");
+      const dir = String(p.direction || "").toLowerCase();
+      if (dir !== "back" && dir !== "forward") {
+        throw new Error("history direction must be 'back' or 'forward'");
+      }
+      const wait = p.waitUntil === "load" || p.waitUntil === "complete" || p.waitUntil === true;
+      const waitTask = wait ? waitForTabComplete(t.id, p.timeoutMs, null) : null;
+      await new Promise((resolve, reject) => {
+        const cb = () => {
+          const err = chrome.runtime.lastError;
+          if (err) reject(new Error(err.message));
+          else resolve();
+        };
+        if (dir === "back") chrome.tabs.goBack(t.id, cb);
+        else chrome.tabs.goForward(t.id, cb);
+      });
+      if (waitTask) {
+        const res = await waitTask;
+        const updated = await tabsGet(t.id);
+        return { tabId: t.id, direction: dir, url: (updated && updated.url) || t.url, loaded: res.loaded };
+      }
+      return { tabId: t.id, direction: dir };
     }
 
     case "close": {
@@ -874,7 +921,7 @@ async function execute(cmd) {
       if ((p.value !== undefined) === (p.label !== undefined)) throw new Error("select needs exactly one of value or label");
       const target = Number.isInteger(p.ref)
         ? `(() => { const s = window["__dshAgentBridgeRefState_v1"]; return s && s.byRef.get(${Number(p.ref)}); })()`
-        : `document.querySelector(${sel(p.selector)})`;
+        : `(() => { ${QUERY_DEEP_FN} return __qDeep(document, ${sel(p.selector)}); })()`;
       const result = await evaluateIn(
         t.id,
         `(() => {
@@ -913,7 +960,7 @@ async function execute(cmd) {
       if (typeof p.checked !== "boolean") throw new Error("check needs a boolean checked value");
       const target = Number.isInteger(p.ref)
         ? `(() => { const s = window["__dshAgentBridgeRefState_v1"]; return s && s.byRef.get(${Number(p.ref)}); })()`
-        : `document.querySelector(${sel(p.selector)})`;
+        : `(() => { ${QUERY_DEEP_FN} return __qDeep(document, ${sel(p.selector)}); })()`;
       const before = await evaluateIn(
         t.id,
         `(() => {
@@ -956,10 +1003,14 @@ async function execute(cmd) {
       const x = Number(p.x);
       const y = Number(p.y);
       if (x < 0 || y < 0 || x >= viewport.width || y >= viewport.height) throw new Error("click point is outside the viewport");
-      await send(t.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
-      await send(t.id, "Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1, buttons: 1 });
-      await send(t.id, "Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1, buttons: 0 });
-      return { tabId: t.id, x: Math.round(x), y: Math.round(y), viewportWidth: viewport.width, viewportHeight: viewport.height };
+      const clickCount = p.clickCount === 2 ? 2 : 1;
+      const modifiers = Number.isInteger(p.modifiers) ? p.modifiers : 0;
+      await send(t.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y, modifiers });
+      for (let c = 1; c <= clickCount; c += 1) {
+        await send(t.id, "Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: c, buttons: 1, modifiers });
+        await send(t.id, "Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: c, buttons: 0, modifiers });
+      }
+      return { tabId: t.id, x: Math.round(x), y: Math.round(y), clickCount, viewportWidth: viewport.width, viewportHeight: viewport.height };
     }
 
     case "click": {
@@ -970,14 +1021,18 @@ async function execute(cmd) {
       const box = await targetBox(t.id, frame, p);
       if (!box) throw new Error("click needs ref from snapshot or selector");
       const clicked = Number.isInteger(p.ref) ? `ref ${p.ref}` : p.selector;
-      await send(t.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y });
-      await send(t.id, "Input.dispatchMouseEvent", {
-        type: "mousePressed", x: box.x, y: box.y, button: "left", clickCount: 1, buttons: 1,
-      });
-      await send(t.id, "Input.dispatchMouseEvent", {
-        type: "mouseReleased", x: box.x, y: box.y, button: "left", clickCount: 1, buttons: 0,
-      });
-      return { tabId: t.id, clicked, frameId: frame.frameId, x: Math.round(box.x), y: Math.round(box.y) };
+      const clickCount = p.clickCount === 2 ? 2 : 1;
+      const modifiers = Number.isInteger(p.modifiers) ? p.modifiers : 0;
+      await send(t.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y, modifiers });
+      for (let c = 1; c <= clickCount; c += 1) {
+        await send(t.id, "Input.dispatchMouseEvent", {
+          type: "mousePressed", x: box.x, y: box.y, button: "left", clickCount: c, buttons: 1, modifiers,
+        });
+        await send(t.id, "Input.dispatchMouseEvent", {
+          type: "mouseReleased", x: box.x, y: box.y, button: "left", clickCount: c, buttons: 0, modifiers,
+        });
+      }
+      return { tabId: t.id, clicked, frameId: frame.frameId, clickCount, x: Math.round(box.x), y: Math.round(box.y) };
     }
 
     case "type": {
@@ -986,6 +1041,34 @@ async function execute(cmd) {
       await attach(t.id);
       const frame = await resolveFrame(t.id, p);
       const fid = evalFrameId(frame);
+      const shouldClear = p.clear !== false;
+      const focusPrep = `
+        e.scrollIntoView({behavior: "instant", block: "center"});
+        e.focus();
+        if (${shouldClear}) {
+          if (e.isContentEditable) {
+            const range = document.createRange();
+            range.selectNodeContents(e);
+            const selection = window.getSelection();
+            selection.removeAllRanges();
+            selection.addRange(range);
+          } else if (e.select && e.tagName !== "SELECT") {
+            e.select();
+          }
+        } else {
+          if (e.isContentEditable) {
+            const range = document.createRange();
+            range.selectNodeContents(e);
+            range.collapse(false);
+            const selection = window.getSelection();
+            selection.removeAllRanges();
+            selection.addRange(range);
+          } else if (typeof e.setSelectionRange === "function" && typeof e.value === "string") {
+            const end = e.value.length;
+            try { e.setSelectionRange(end, end); } catch (_) {}
+          }
+        }
+      `;
       if (Number.isInteger(p.ref)) {
         const ok = await evaluateIn(
           t.id,
@@ -993,17 +1076,7 @@ async function execute(cmd) {
             const state = window["__dshAgentBridgeRefState_v1"];
             const e = state && state.byRef.get(${Number(p.ref)});
             if (!e || !e.isConnected) return false;
-            e.scrollIntoView({behavior: "instant", block: "center"});
-            e.focus();
-            if (e.isContentEditable) {
-              const range = document.createRange();
-              range.selectNodeContents(e);
-              const selection = window.getSelection();
-              selection.removeAllRanges();
-              selection.addRange(range);
-            } else if (e.select && e.tagName !== "SELECT") {
-              e.select();
-            }
+            ${focusPrep}
             return true;
           })()`,
           fid,
@@ -1012,18 +1085,13 @@ async function execute(cmd) {
       } else if (p.selector) {
         const ok = await evaluateIn(
           t.id,
-          `(() => { const e = document.querySelector(${sel(p.selector)}); if (!e) return false;
-            e.scrollIntoView({behavior: "instant", block: "center"}); e.focus();
-            if (e.isContentEditable) {
-              const range = document.createRange();
-              range.selectNodeContents(e);
-              const selection = window.getSelection();
-              selection.removeAllRanges();
-              selection.addRange(range);
-            } else if (e.select && e.tagName !== 'SELECT') {
-              e.select();
-            }
-            return true; })()`,
+          `(() => {
+            ${QUERY_DEEP_FN}
+            const e = __qDeep(document, ${sel(p.selector)});
+            if (!e) return false;
+            ${focusPrep}
+            return true;
+          })()`,
           fid,
         );
         if (!ok) throw new Error("selector not found: " + p.selector);
@@ -1118,7 +1186,7 @@ async function execute(cmd) {
         ? `(() => { const s = window["__dshAgentBridgeRefState_v1"]; const e = s && s.byRef.get(${Number(p.ref)});
             if (!e || !e.isConnected) return null; return e; })()`
         : p.selector
-          ? `(() => { const e = document.querySelector(${sel(p.selector)}); return e; })()`
+          ? `(() => { ${QUERY_DEEP_FN} return __qDeep(document, ${sel(p.selector)}); })()`
           : null;
       if (!expr) throw new Error("upload needs ref or selector pointing at an input[type=file]");
       const handle = await evaluateHandleIn(t.id, expr, evalFrameId(frame));
@@ -1132,7 +1200,7 @@ async function execute(cmd) {
       }
       const after = await evaluateIn(
         t.id,
-        `(() => { const e = ${Number.isInteger(p.ref) ? `(window["__dshAgentBridgeRefState_v1"] && window["__dshAgentBridgeRefState_v1"].byRef.get(${Number(p.ref)}))` : `document.querySelector(${sel(p.selector)})`};
+        `(() => { ${QUERY_DEEP_FN} const e = ${Number.isInteger(p.ref) ? `(window["__dshAgentBridgeRefState_v1"] && window["__dshAgentBridgeRefState_v1"].byRef.get(${Number(p.ref)}))` : `__qDeep(document, ${sel(p.selector)})`};
           if (!e) return null;
           return { name: e.name || "", files: Array.from(e.files || []).map((f) => f.name), accept: e.accept || "" }; })()`,
         evalFrameId(frame),
@@ -1207,15 +1275,20 @@ async function execute(cmd) {
       await attach(t.id);
       const viewport = await evaluate(t.id, "({width: innerWidth, height: innerHeight, deviceScaleFactor: devicePixelRatio, scrollX, scrollY})");
       const clip = p.clip && typeof p.clip === "object" ? p.clip : null;
+      const rawFmt = String(p.format || "png").toLowerCase();
+      const format = rawFmt === "jpg" ? "jpeg" : (rawFmt === "jpeg" || rawFmt === "webp" ? rawFmt : "png");
       const opts = {
-        format: "png",
+        format,
         captureBeyondViewport: !!p.full || !!clip,
       };
+      if (format !== "png" && Number.isFinite(p.quality)) {
+        opts.quality = Math.max(1, Math.min(100, Math.round(Number(p.quality))));
+      }
       if (clip) {
         if (clip.selector) {
           const box = await evaluate(
             t.id,
-            `(() => { const e = document.querySelector(${sel(String(clip.selector))}); if (!e) return null;
+            `(() => { ${QUERY_DEEP_FN} const e = __qDeep(document, ${sel(String(clip.selector))}); if (!e) return null;
               e.scrollIntoView({behavior: "instant", block: "center", inline: "center"});
               const r = e.getBoundingClientRect();
               return {x: r.x + scrollX, y: r.y + scrollY, width: r.width, height: r.height}; })()`,
@@ -1341,8 +1414,10 @@ async function execute(cmd) {
             case "click":
               if (step.ref !== undefined) sub.ref = step.ref;
               if (step.selector !== undefined) sub.selector = step.selector;
+              if (step.clickCount !== undefined) sub.clickCount = step.clickCount;
+              if (step.modifiers !== undefined) sub.modifiers = step.modifiers;
               if (sub.ref === undefined && sub.selector === undefined) throw new Error("batch click needs ref or selector");
-              summary = `click ${sub.ref !== undefined ? `ref ${sub.ref}` : sub.selector}`;
+              summary = `${step.clickCount === 2 ? "double-click" : "click"} ${sub.ref !== undefined ? `ref ${sub.ref}` : sub.selector}`;
               break;
             case "hover":
               if (step.ref !== undefined) sub.ref = step.ref;
@@ -1368,6 +1443,7 @@ async function execute(cmd) {
             case "type":
               if (typeof step.text !== "string") throw new Error("batch type needs text");
               sub.text = step.text;
+              if (step.clear !== undefined) sub.clear = step.clear;
               if (step.ref !== undefined) sub.ref = step.ref;
               if (step.selector !== undefined) sub.selector = step.selector;
               summary = `type ${step.text.length} chars`;
@@ -1474,15 +1550,21 @@ const MAX_INFLIGHT = 16;
 const tabQueues = new Map();
 let inflightCount = 0;
 
-function commandQueueKey(cmd) {
+async function resolveCommandQueueKey(cmd) {
   const p = (cmd && cmd.params) || {};
   if (p.tabId != null) return `tab:${p.tabId}`;
+  if (cmd && cmd.action !== "open") {
+    try {
+      const t = await pickTab(p);
+      if (t && t.id != null) return `tab:${t.id}`;
+    } catch (_) {}
+  }
   if (p.match) return `match:${p.match}`;
   if (p.index != null) return `index:${p.index}`;
   return "active";
 }
 
-function dispatchCommand(cmd) {
+async function dispatchCommand(cmd) {
   inflightCount += 1;
   const run = async () => {
     let out;
@@ -1510,7 +1592,7 @@ function dispatchCommand(cmd) {
     return;
   }
 
-  const key = commandQueueKey(cmd);
+  const key = await resolveCommandQueueKey(cmd);
   const prev = tabQueues.get(key) || Promise.resolve();
   const next = prev.catch(() => {}).then(run);
   const tail = next.finally(() => {
