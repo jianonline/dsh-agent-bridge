@@ -3,6 +3,21 @@
 All notable changes to **dsh-agent-bridge** are documented in this file.  
 中文更新日志请见 [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)。
 
+## [1.7.0] - 2026-12-06
+
+### Fixed
+- **Icon-only buttons/links & whitespace noise in `browser_snapshot` (`background.js`)**: Collapsed multi-line/repeated whitespace in element `name` labels and added fallback to child `img[alt]` when visible text and ARIA labels are empty.
+- **Diagnostic visibility on `browser_wait_for` timeout (`background.js`, `lib/index.js`, `mcp-server/index.mjs`)**: Captured `lastError` inside the polling loop (e.g., invalid CSS selector or throwing JS `expression`) and surfaced it in timeout responses instead of silently returning a generic timeout.
+- **Screenshot `clip` coordinate & scale clamping (`background.js`)**: Clamped `clip.x`/`clip.y` to `>= 0` (preventing CDP failures on partially off-screen elements) and `clip.scale` to `[0.25, 4]`.
+- **Strict integer option validation in CLI (`scripts/cli.mjs`)**: Added `parseIntOpt` validation for `--tab`, `--max`, `--ref`, and `--quality` so non-numeric values fail immediately with a clear error instead of sending `NaN` to the relay.
+
+### Added
+- **Lean MCP tool preset (`mcp-server/index.mjs`, `install/install-unix.sh`)**: Added `--preset full|core` (and `DSH_AGENT_BRIDGE_MCP_PRESET` env var) so MCP clients can expose either all 32 tools (`full`, default) or the 12 essential tools (`core`) to reduce LLM context token overhead; supported by `--print-config --preset core` and `install-unix.sh --mcp-config --preset core`.
+- **Expanded E2E tests (`scripts/check.mjs`)**: Added assertions for `--preset core` (12 tools exposed), `--print-config --preset core`, and CLI invalid `--tab` rejection.
+
+### Changed
+- **Further shared-core deduplication (`dsh-agent-bridge/lib/index.js`, `mcp-server/index.mjs`)**: Migrated `browser_shot` and `browser_batch` in both the DSH plugin and MCP server to reuse `parseShotFormat`, `saveScreenshot`, and `normalizeBatchSteps` from `dsh-agent-bridge/lib/core.js`.
+
 ## [1.6.0] - 2026-12-06
 
 ### Added

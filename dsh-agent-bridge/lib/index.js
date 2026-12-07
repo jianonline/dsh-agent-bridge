@@ -6,9 +6,6 @@
  */
 import z from "@deepseek-ai/schemastery";
 import { defineTool } from "@deepseek-ai/dsh-tools";
-import { randomUUID } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
 import {
   DEFAULT_SNAP_MAX,
   DEFAULT_TEXT_MAX,
@@ -18,9 +15,12 @@ import {
   callBridge,
   clip,
   frameSelector,
+  normalizeBatchSteps,
+  parseShotFormat,
   probeHealth,
   resolveKey,
   resolveModifiers,
+  saveScreenshot,
   tabSelector,
 } from "./core.js";
 
@@ -396,22 +396,16 @@ export function apply(ctx, config) {
       ],
     },
     execute: async (args) => {
-      const rawFmt = String(args.format || "png").toLowerCase();
-      const format = rawFmt === "jpg" ? "jpeg" : (rawFmt === "jpeg" || rawFmt === "webp" ? rawFmt : "png");
-      const ext = format === "jpeg" ? "jpg" : format;
+      const { format, ext } = parseShotFormat(args.format);
       const params = { ...tabSelector(args), full: args.full === true, format };
       if (format !== "png" && Number.isFinite(args.quality)) params.quality = args.quality;
       if (args.clip && typeof args.clip === "object") params.clip = args.clip;
       const data = await callBridge(endpoint, "shot", params, timeoutMs);
-      const dir = args.path ? resolve(args.path) : join(process.cwd(), ".agent-bridge");
-      await mkdir(dir, { recursive: true });
-      const file = join(dir, `shot-${Date.now()}-${randomUUID().slice(0, 8)}.${ext}`);
-      const bytes = Buffer.from(String(data.data || ""), "base64");
-      await writeFile(file, bytes);
+      const saved = await saveScreenshot(data.data, { path: args.path, ext });
       return {
         tabId: data.tabId,
-        path: file,
-        bytes: bytes.length,
+        path: saved.path,
+        bytes: saved.bytes,
         viewportWidth: data.viewportWidth,
         viewportHeight: data.viewportHeight,
         deviceScaleFactor: data.deviceScaleFactor,
@@ -630,7 +624,7 @@ export function apply(ctx, config) {
           type: "text",
           text: value.met
             ? `Condition met after ${value.waitedMs}ms in tab ${value.tabId}.`
-            : `Condition never became true within ${value.waitedMs}ms in tab ${value.tabId}.`,
+            : `Condition never became true within ${value.waitedMs}ms in tab ${value.tabId}.${value.lastError ? ` Last error: ${value.lastError}` : ""}`,
         },
       ],
     },
@@ -649,7 +643,7 @@ export function apply(ctx, config) {
       if (args.url !== undefined) params.url = args.url;
       if (args.expression !== undefined) params.expression = args.expression;
       const data = await callBridge(endpoint, "waitFor", params, budget + 5000);
-      return { tabId: data.tabId, met: data.met === true, waitedMs: data.waitedMs };
+      return { tabId: data.tabId, met: data.met === true, waitedMs: data.waitedMs, ...(data.lastError ? { lastError: data.lastError } : {}) };
     },
     presentCall: (args) => ({
       card: "generic",
@@ -938,30 +932,7 @@ export function apply(ctx, config) {
     },
     timeoutMs: 240000,
     execute: async (args) => {
-      if (!Array.isArray(args.steps) || !args.steps.length) {
-        throw new Error("browser_batch needs a non-empty steps array");
-      }
-      let extraWaitMs = 0;
-      const normalizedSteps = args.steps.map((rawStep) => {
-        const step = { ...(rawStep || {}) };
-        const action = String(step.action || "").toLowerCase();
-        if (action === "key" && typeof step.key === "string") {
-          const modifiers = resolveModifiers(step.modifiers);
-          const resolved = resolveKey(step.key, modifiers);
-          step.key = resolved.key;
-          step.code = resolved.code;
-          step.modifiers = modifiers;
-          if (resolved.vk !== undefined) step.vk = resolved.vk;
-          if (resolved.text !== undefined) step.text = resolved.text;
-        } else if ((action === "click" || action === "click_at" || action === "clickat") && step.modifiers !== undefined) {
-          step.modifiers = resolveModifiers(step.modifiers);
-        } else if (action === "wait_for" || action === "waitfor") {
-          const waitBudget = Number.isInteger(step.timeoutMs) && step.timeoutMs > 0 ? step.timeoutMs : DEFAULT_WAIT_MS;
-          step.timeoutMs = waitBudget;
-          extraWaitMs += waitBudget;
-        }
-        return step;
-      });
+      const { steps: normalizedSteps, extraWaitMs } = normalizeBatchSteps(args.steps, DEFAULT_WAIT_MS);
       const batchTimeout = Math.min(240000, Math.max(timeoutMs, extraWaitMs + 20000));
       const data = await callBridge(
         endpoint,

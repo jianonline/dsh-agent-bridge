@@ -769,7 +769,8 @@ async function execute(cmd) {
             const labelledBy = (e.getAttribute("aria-labelledby") || "").split(" ").filter(Boolean).map((id) => (rootNode && rootNode.getElementById ? rootNode.getElementById(id) : null) || document.getElementById(id)).filter(Boolean).map((n) => n.innerText || n.textContent || "").join(" ");
             const labels = e.labels ? Array.from(e.labels).map((n) => n.innerText || n.textContent || "").join(" ") : "";
             const inputBtnValue = (tag === "input" && (e.type === "submit" || e.type === "button" || e.type === "reset")) ? e.value : "";
-            const name = String(e.getAttribute("aria-label") || labelledBy || labels || e.innerText || e.textContent || inputBtnValue || e.getAttribute("placeholder") || e.title || e.getAttribute("alt") || "").trim().slice(0, 200);
+            const childImgAlt = (!e.innerText && e.querySelector) ? (e.querySelector("img[alt]")?.getAttribute("alt") || "") : "";
+            const name = String(e.getAttribute("aria-label") || labelledBy || labels || e.innerText || e.textContent || inputBtnValue || childImgAlt || e.getAttribute("placeholder") || e.title || e.getAttribute("alt") || "").replace(/\s+/g, " ").trim().slice(0, 200);
             const out = { ref, kind, name };
             if (e.type !== "password" && e.type !== "checkbox" && e.type !== "radio" && "value" in e && e.value !== "") out.value = String(e.value).slice(0, 500);
             if (e.href) out.href = e.href;
@@ -881,14 +882,20 @@ async function execute(cmd) {
         };
         const started = Date.now();
         const deadline = started + ${budget};
+        let lastError = null;
         while (Date.now() < deadline) {
-          try { if (${checks.join(" && ")}) return { met: true, waitedMs: Date.now() - started }; } catch (_) {}
+          try {
+            if (${checks.join(" && ")}) return { met: true, waitedMs: Date.now() - started };
+            lastError = null;
+          } catch (err) {
+            lastError = String((err && err.message) || err);
+          }
           await new Promise((r) => setTimeout(r, 100));
         }
-        return { met: false, waitedMs: Date.now() - started };
+        return { met: false, waitedMs: Date.now() - started, lastError };
       })()`;
       const r = await evaluateIn(t.id, expr, evalFrameId(frame));
-      return { tabId: t.id, frameId: frame.frameId, met: r.met === true, waitedMs: r.waitedMs };
+      return { tabId: t.id, frameId: frame.frameId, met: r.met === true, waitedMs: r.waitedMs, ...(r.lastError ? { lastError: r.lastError } : {}) };
     }
 
     case "scroll": {
@@ -1311,7 +1318,8 @@ async function execute(cmd) {
           if (box.width <= 0 || box.height <= 0) {
             throw new Error("clip selector target has zero width or height: " + clip.selector);
           }
-          opts.clip = { x: box.x, y: box.y, width: box.width, height: box.height, scale: clip.scale || 1 };
+          const clipScale = Number.isFinite(Number(clip.scale)) && Number(clip.scale) > 0 ? Math.max(0.25, Math.min(4, Number(clip.scale))) : 1;
+          opts.clip = { x: Math.max(0, box.x), y: Math.max(0, box.y), width: box.width, height: box.height, scale: clipScale };
         } else {
           const x = Number(clip.x);
           const y = Number(clip.y);
@@ -1320,7 +1328,8 @@ async function execute(cmd) {
           if (![x, y, width, height].every(Number.isFinite) || width <= 0 || height <= 0) {
             throw new Error("clip needs finite x, y, width > 0 and height > 0 (CSS pixels)");
           }
-          opts.clip = { x: x + viewport.scrollX, y: y + viewport.scrollY, width, height, scale: clip.scale || 1 };
+          const clipScale = Number.isFinite(Number(clip.scale)) && Number(clip.scale) > 0 ? Math.max(0.25, Math.min(4, Number(clip.scale))) : 1;
+          opts.clip = { x: Math.max(0, x + viewport.scrollX), y: Math.max(0, y + viewport.scrollY), width, height, scale: clipScale };
         }
       }
       const r = await send(t.id, "Page.captureScreenshot", opts);

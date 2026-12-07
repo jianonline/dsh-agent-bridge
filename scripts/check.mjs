@@ -400,14 +400,52 @@ async function runRelayIntegrationTests() {
         assert.ok(cfgJson.mcpServers && cfgJson.mcpServers["agent-bridge"]);
         assert.equal(cfgJson.mcpServers["agent-bridge"].command.includes("/Cellar/node/"), false, "MCP config must not hardcode versioned Cellar node path");
 
+        // --print-config --preset core includes ["--preset", "core"] in args
+        const coreCfgOut = execFileSync(process.execPath, ["mcp-server/index.mjs", "--print-config", "--preset", "core"], { cwd: ROOT, encoding: "utf8" });
+        const coreCfgJson = JSON.parse(coreCfgOut);
+        assert.deepEqual(coreCfgJson.mcpServers["agent-bridge"].args.slice(-2), ["--preset", "core"]);
+
         console.log("OK   MCP stdio integration tests (initialize, 32 tools/list, browser_ping round-trip, config, error handling)");
       } finally {
         rl.close();
         mcpChild.kill("SIGTERM");
       }
+
+      // 7b. MCP --preset core exposes exactly 12 essential tools
+      const coreChild = spawn(process.execPath, ["mcp-server/index.mjs", "--preset", "core"], {
+        cwd: ROOT,
+        env: { ...process.env, DSH_AGENT_BRIDGE_PORT: String(port), DSH_AGENT_BRIDGE_TOKEN_FILE: tokenPath },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      const coreRl = createInterface({ input: coreChild.stdout });
+      const corePending = new Map();
+      coreRl.on("line", (line) => {
+        const msg = JSON.parse(line);
+        if (msg.id != null && corePending.has(msg.id)) {
+          corePending.get(msg.id)(msg);
+          corePending.delete(msg.id);
+        }
+      });
+      const coreRpc = (id, method, params) =>
+        new Promise((resolveRpc, rejectRpc) => {
+          const t = setTimeout(() => rejectRpc(new Error(`MCP core RPC timeout: ${method}`)), 5000);
+          corePending.set(id, (msg) => {
+            clearTimeout(t);
+            resolveRpc(msg);
+          });
+          coreChild.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+        });
+      try {
+        const coreList = await coreRpc(1, "tools/list", {});
+        assert.equal(coreList.result.tools.length, 12, "MCP --preset core should expose exactly 12 tools");
+        console.log("OK   MCP core preset test (12 tools exposed)");
+      } finally {
+        coreRl.close();
+        coreChild.kill("SIGTERM");
+      }
     }
 
-    // 8. Live CLI integration test (health + ping --json)
+    // 8. Live CLI integration test (health + ping --json + invalid integer arg rejection)
     if (existsSync(join(ROOT, "scripts/cli.mjs"))) {
       const cliEnv = {
         ...process.env,
@@ -434,7 +472,15 @@ async function runRelayIntegrationTests() {
       });
       const cliPingJson = JSON.parse(cliOut);
       assert.equal(cliPingJson.pong, true);
-      console.log("OK   CLI integration tests (health, ping --json round-trip)");
+
+      let rejectedInvalidTab = false;
+      try {
+        execFileSync(process.execPath, ["scripts/cli.mjs", "tabs", "--tab", "abc"], { cwd: ROOT, env: cliEnv, stdio: "pipe" });
+      } catch (err) {
+        rejectedInvalidTab = /invalid --tab integer/.test(String(err.stderr || ""));
+      }
+      assert.equal(rejectedInvalidTab, true, "CLI must reject non-integer --tab values");
+      console.log("OK   CLI integration tests (health, ping --json round-trip, strict int validation)");
     }
   } catch (err) {
     errors.push(`FAIL Relay integration tests:\n${err.stack || err.message || err}`);

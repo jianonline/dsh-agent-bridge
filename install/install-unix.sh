@@ -18,6 +18,7 @@ AUTOSTART=1
 START=1
 MODE="install"
 DSH_PROFILE=""
+MCP_PRESET="full"
 OPEN_EXT=0
 
 while [ $# -gt 0 ]; do
@@ -30,6 +31,11 @@ while [ $# -gt 0 ]; do
     --dsh-profile)
       [ $# -ge 2 ] && [ -n "$2" ] || { echo "error: --dsh-profile requires a profile name" >&2; exit 2; }
       DSH_PROFILE="$2"
+      shift 2
+      ;;
+    --preset)
+      [ $# -ge 2 ] && [ -n "$2" ] || { echo "error: --preset requires 'full' or 'core'" >&2; exit 2; }
+      MCP_PRESET="$2"
       shift 2
       ;;
     --open-ext) OPEN_EXT=1; shift ;;
@@ -171,7 +177,7 @@ if [ "$MODE" = "mcp-config" ]; then
   [ -f "$MCP_SCRIPT" ] || die "mcp-server/index.mjs not found under $DEST_ROOT"
   NODE_BIN="$(command -v node 2>/dev/null || echo /opt/homebrew/bin/node)"
   if [ -x "$NODE_BIN" ]; then
-    "$NODE_BIN" "$MCP_SCRIPT" --print-config
+    "$NODE_BIN" "$MCP_SCRIPT" --print-config --preset "$MCP_PRESET"
   else
     printf '{\n  "mcpServers": {\n    "agent-bridge": {\n      "command": "node",\n      "args": ["%s"]\n    }\n  }\n}\n' "$MCP_SCRIPT"
   fi

@@ -3,6 +3,21 @@
 本文件记录 **dsh-agent-bridge** 的所有重要变更。  
 English changelog: [CHANGELOG.md](CHANGELOG.md)
 
+## [1.7.0] - 2026-12-06
+
+### 修复（Fixed）
+- **修复 `browser_snapshot` 图标按钮/链接缺名与空白噪声（`background.js`）**：折叠元素 `name` 中的多余换行与连续空白，并在文本与 ARIA 标签均为空时自动回退读取子级 `img[alt]`。
+- **修复 `browser_wait_for` 超时吞错（`background.js`, `lib/index.js`, `mcp-server/index.mjs`）**：轮询期间捕获并保留 `lastError`（如非法 CSS 选择器或 `expression` 抛错），超时后在返回信息中直接提示具体错误原因。
+- **修复裁剪截图 `clip` 负坐标与极端缩放报错（`background.js`）**：将 `clip.x`/`clip.y` 钳制为 `>= 0`（避免部分滚出视口的元素触发 CDP 异常），并将 `clip.scale` 限制在 `[0.25, 4]`。
+- **修复 CLI 整数参数静默变 `NaN`（`scripts/cli.mjs`）**：为 `--tab`、`--max`、`--ref`、`--quality` 增加严格整数校验（`parseIntOpt`），非法输入立即报错退出。
+
+### 新增（Added）
+- **MCP 精简工具集 `--preset core`（`mcp-server/index.mjs`, `install/install-unix.sh`）**：支持 `--preset full|core`（及环境变量 `DSH_AGENT_BRIDGE_MCP_PRESET`），在保留默认全部 32 个工具（`full`）的基础上，可选仅暴露 12 个高频核心工具（`core`）以显著节省大模型上下文 Token；同步支持 `--print-config --preset core` 与 `install-unix.sh --mcp-config --preset core`。
+- **扩充自动化测试（`scripts/check.mjs`）**：新增 `--preset core`（12 工具）实测、`--print-config --preset core` 断言与 CLI 非法整数参数拒绝校验。
+
+### 变更（Changed）
+- **深化共享核心复用（`dsh-agent-bridge/lib/index.js`, `mcp-server/index.mjs`）**：DSH 插件与 MCP Server 的 `browser_shot` 和 `browser_batch` 统一复用 `dsh-agent-bridge/lib/core.js` 中的 `parseShotFormat`、`saveScreenshot` 与 `normalizeBatchSteps`。
+
 ## [1.6.0] - 2026-12-06
 
 ### 新增（Added）

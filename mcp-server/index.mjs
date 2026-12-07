@@ -1,12 +1,9 @@
 #!/usr/bin/env node
 /**
  * Zero-dependency MCP (Model Context Protocol) stdio server for DSH Agent Bridge.
- * Shared transport/token/key helpers live in ../dsh-agent-bridge/lib/core.js.
+ * Shared transport/token/key/screenshot/batch helpers live in ../dsh-agent-bridge/lib/core.js.
  */
-import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import {
@@ -16,16 +13,50 @@ import {
   callBridge as coreCallBridge,
   clip as clipStr,
   frameSelector as frameSel,
+  normalizeBatchSteps,
+  parseShotFormat,
   probeHealth as coreProbeHealth,
   resolveKey,
   resolveModifiers,
+  saveScreenshot,
   tabSelector as tabSel,
 } from "../dsh-agent-bridge/lib/core.js";
 
 const SERVER_NAME = "dsh-agent-bridge";
-const SERVER_VERSION = "1.6.0";
+const SERVER_VERSION = "1.7.0";
 const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
+
+const CORE_PRESET_NAMES = new Set([
+  "browser_ping",
+  "browser_tabs",
+  "browser_snapshot",
+  "browser_text",
+  "browser_click",
+  "browser_type",
+  "browser_key",
+  "browser_goto",
+  "browser_wait_for",
+  "browser_shot",
+  "browser_dialog",
+  "browser_batch",
+]);
+
+function parsePreset(argv) {
+  let raw = process.env.DSH_AGENT_BRIDGE_MCP_PRESET || "full";
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i] === "--preset" && i + 1 < argv.length) raw = argv[i + 1];
+    else if (argv[i].startsWith("--preset=")) raw = argv[i].slice("--preset=".length);
+  }
+  const val = String(raw).trim().toLowerCase();
+  if (val !== "full" && val !== "core") {
+    process.stderr.write(`error: invalid --preset "${raw}" (expected full or core)\n`);
+    process.exit(1);
+  }
+  return val;
+}
+
+const PRESET = parsePreset(process.argv.slice(2));
 
 function stableNodeCommand() {
   const exec = process.execPath;
@@ -43,9 +74,10 @@ if (process.argv.includes("--version") || process.argv.includes("-v")) {
   process.exit(0);
 }
 if (process.argv.includes("--print-config")) {
+  const args = PRESET === "core" ? [SCRIPT_PATH, "--preset", "core"] : [SCRIPT_PATH];
   process.stdout.write(
     JSON.stringify(
-      { mcpServers: { "agent-bridge": { command: stableNodeCommand(), args: [SCRIPT_PATH] } } },
+      { mcpServers: { "agent-bridge": { command: stableNodeCommand(), args } } },
       null,
       2,
     ) + "\n",
@@ -55,7 +87,9 @@ if (process.argv.includes("--print-config")) {
 if (process.argv.includes("--help") || process.argv.includes("-h")) {
   process.stdout.write(
     `${SERVER_NAME} MCP stdio server v${SERVER_VERSION}\n` +
-      `Usage: node mcp-server/index.mjs [--print-config | --version | --help]\n`,
+      `Usage: node mcp-server/index.mjs [--preset full|core] [--print-config | --version | --help]\n` +
+      `  --preset full   Expose all 32 browser tools (default)\n` +
+      `  --preset core   Expose 12 essential tools to save LLM context tokens\n`,
   );
   process.exit(0);
 }
@@ -242,23 +276,16 @@ const TOOLS = [
       clip: objSchema({ x: { type: "number" }, y: { type: "number" }, width: { type: "number" }, height: { type: "number" }, selector: { type: "string" }, scale: { type: "number" } }),
     }),
     run: async (a) => {
-      const rawFmt = String(a.format || "png").toLowerCase();
-      const format = rawFmt === "jpg" ? "jpeg" : (rawFmt === "jpeg" || rawFmt === "webp" ? rawFmt : "png");
-      const ext = format === "jpeg" ? "jpg" : format;
-      const mimeType = format === "jpeg" ? "image/jpeg" : format === "webp" ? "image/webp" : "image/png";
+      const { format, ext, mimeType } = parseShotFormat(a.format);
       const params = { ...tabSel(a), full: a.full === true, format };
       if (format !== "png" && Number.isFinite(a.quality)) params.quality = a.quality;
       if (a.clip && typeof a.clip === "object") params.clip = a.clip;
       const d = await callBridge("shot", params);
-      const dir = a.path ? resolve(a.path) : join(process.cwd(), ".agent-bridge");
-      await mkdir(dir, { recursive: true });
-      const file = join(dir, `shot-${Date.now()}-${randomUUID().slice(0, 8)}.${ext}`);
       const b64 = String(d.data || "");
-      const bytes = Buffer.from(b64, "base64");
-      await writeFile(file, bytes);
-      const summary = `Screenshot saved: ${file} (${bytes.length} bytes, viewport ${d.viewportWidth}x${d.viewportHeight} @${d.deviceScaleFactor}x).`;
+      const saved = await saveScreenshot(b64, { path: a.path, ext });
+      const summary = `Screenshot saved: ${saved.path} (${saved.bytes} bytes, viewport ${d.viewportWidth}x${d.viewportHeight} @${d.deviceScaleFactor}x).`;
       const content = [{ type: "text", text: summary }];
-      if (a.inlineImage !== false && b64 && bytes.length <= 4 * 1024 * 1024) {
+      if (a.inlineImage !== false && b64 && saved.bytes <= 4 * 1024 * 1024) {
         content.push({ type: "image", data: b64, mimeType });
       }
       return { content };
@@ -359,7 +386,8 @@ const TOOLS = [
       if (a.url !== undefined) params.url = a.url;
       if (a.expression !== undefined) params.expression = a.expression;
       const d = await callBridge("waitFor", params, budget + 5000);
-      return d.met ? `Condition met after ${d.waitedMs}ms in tab ${d.tabId}.` : `Timed out after ${d.waitedMs}ms in tab ${d.tabId}.`;
+      const errNote = !d.met && d.lastError ? ` (last error: ${d.lastError})` : "";
+      return d.met ? `Condition met after ${d.waitedMs}ms in tab ${d.tabId}.` : `Timed out after ${d.waitedMs}ms in tab ${d.tabId}${errNote}.`;
     },
   },
   {
@@ -506,27 +534,7 @@ const TOOLS = [
       },
     }, ["steps"]),
     run: async (a) => {
-      if (!Array.isArray(a.steps) || !a.steps.length) throw new Error("browser_batch needs a non-empty steps array");
-      let extraWaitMs = 0;
-      const steps = a.steps.map((raw) => {
-        const s = { ...(raw || {}) };
-        const act = String(s.action || "").toLowerCase();
-        if (act === "key" && typeof s.key === "string") {
-          const mods = resolveModifiers(s.modifiers);
-          const res = resolveKey(s.key, mods);
-          s.key = res.key;
-          s.code = res.code;
-          s.modifiers = mods;
-          if (res.vk !== undefined) s.vk = res.vk;
-          if (res.text !== undefined) s.text = res.text;
-        } else if ((act === "click" || act === "click_at" || act === "clickat") && s.modifiers !== undefined) {
-          s.modifiers = resolveModifiers(s.modifiers);
-        } else if (act === "wait_for" || act === "waitfor") {
-          s.timeoutMs = Number.isInteger(s.timeoutMs) && s.timeoutMs > 0 ? s.timeoutMs : DEFAULT_WAIT_MS;
-          extraWaitMs += s.timeoutMs;
-        }
-        return s;
-      });
+      const { steps, extraWaitMs } = normalizeBatchSteps(a.steps);
       const budget = Math.min(240000, Math.max(TIMEOUT_MS, extraWaitMs + 20000));
       const d = await callBridge("batch", { ...tabSel(a), ...frameSel(a), steps }, budget);
       const rows = (d.results || [])
@@ -537,7 +545,8 @@ const TOOLS = [
   },
 ];
 
-const TOOL_MAP = new Map(TOOLS.map((t) => [t.name, t]));
+const ACTIVE_TOOLS = PRESET === "core" ? TOOLS.filter((t) => CORE_PRESET_NAMES.has(t.name)) : TOOLS;
+const TOOL_MAP = new Map(ACTIVE_TOOLS.map((t) => [t.name, t]));
 const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\n");
 
 async function handleRequest(msg) {
@@ -557,7 +566,7 @@ async function handleRequest(msg) {
       return;
     }
     if (method === "tools/list") {
-      send({ jsonrpc: "2.0", id, result: { tools: TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) } });
+      send({ jsonrpc: "2.0", id, result: { tools: ACTIVE_TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) } });
       return;
     }
     if (method === "tools/call") {

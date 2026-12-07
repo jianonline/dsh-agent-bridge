@@ -1,5 +1,6 @@
-# Local authentication secret — generate a fresh one on each install.
+# Local authentication secret and install metadata — generated on each machine.
 bridge-token.txt
+deployment.txt
 
 # Dependencies, caches and local backups
 node_modules/

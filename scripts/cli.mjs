@@ -16,7 +16,7 @@ import {
   saveScreenshot,
 } from "../dsh-agent-bridge/lib/core.js";
 
-const CLI_VERSION = "1.6.0";
+const CLI_VERSION = "1.7.0";
 const PORT = process.env.DSH_AGENT_BRIDGE_PORT || "9231";
 const ENDPOINT = (process.env.DSH_AGENT_BRIDGE_ENDPOINT || `http://127.0.0.1:${PORT}`).replace(/\/+$/, "");
 const TIMEOUT_MS = Math.max(5000, Number(process.env.DSH_AGENT_BRIDGE_TIMEOUT_MS) || 60000);
@@ -66,9 +66,17 @@ function parseArgs(argv) {
   return { pos, opts };
 }
 
+function parseIntOpt(name, raw, min = 0) {
+  const s = String(raw).trim();
+  if (!/^-?\d+$/.test(s)) throw new Error(`invalid --${name} integer: ${raw}`);
+  const n = Number(s);
+  if (!Number.isSafeInteger(n) || n < min) throw new Error(`--${name} must be an integer >= ${min} (got ${raw})`);
+  return n;
+}
+
 function baseTarget(opts) {
   const out = {};
-  if (opts.tab !== undefined) out.tabId = Number(opts.tab);
+  if (opts.tab !== undefined) out.tabId = parseIntOpt("tab", opts.tab, 0);
   if (opts.match !== undefined) out.match = opts.match;
   if (opts.frame !== undefined) out.frameId = opts.frame;
   return out;
@@ -114,7 +122,7 @@ async function main() {
     return;
   }
   if (cmd === "snapshot") {
-    const params = { ...target, max: opts.max ? Number(opts.max) : DEFAULT_SNAP_MAX, diff: !!opts.diff, text: !!opts.text, ...(opts.filter ? { filter: opts.filter } : {}) };
+    const params = { ...target, max: opts.max !== undefined ? parseIntOpt("max", opts.max, 1) : DEFAULT_SNAP_MAX, diff: !!opts.diff, text: !!opts.text, ...(opts.filter ? { filter: opts.filter } : {}) };
     const d = await callBridge(ENDPOINT, "snapshot", params, TIMEOUT_MS);
     if (opts.json) process.stdout.write(JSON.stringify(d, null, 2) + "\n");
     else {
@@ -131,7 +139,7 @@ async function main() {
   }
   if (cmd === "text") {
     const d = await callBridge(ENDPOINT, "text", target, TIMEOUT_MS);
-    const { text } = clip(d.value, opts.max ? Number(opts.max) : DEFAULT_TEXT_MAX);
+    const { text } = clip(d.value, opts.max !== undefined ? parseIntOpt("max", opts.max, 1) : DEFAULT_TEXT_MAX);
     process.stdout.write(opts.json ? JSON.stringify({ tabId: d.tabId, text }, null, 2) + "\n" : text + "\n");
     return;
   }
@@ -165,7 +173,7 @@ async function main() {
     return;
   }
   if (cmd === "type") {
-    const params = { ...target, text: rest[0] ?? "", ...(opts.ref !== undefined ? { ref: Number(opts.ref) } : {}), ...(opts.selector !== undefined ? { selector: opts.selector } : {}), ...(opts.append ? { clear: false } : {}) };
+    const params = { ...target, text: rest[0] ?? "", ...(opts.ref !== undefined ? { ref: parseIntOpt("ref", opts.ref, 1) } : {}), ...(opts.selector !== undefined ? { selector: opts.selector } : {}), ...(opts.append ? { clear: false } : {}) };
     const d = await callBridge(ENDPOINT, "type", params, TIMEOUT_MS);
     process.stdout.write(opts.json ? JSON.stringify(d, null, 2) + "\n" : `Typed ${d.typed} chars into tab ${d.tabId}\n`);
     return;
@@ -181,7 +189,7 @@ async function main() {
   }
   if (cmd === "shot") {
     const { format, ext } = parseShotFormat(opts.format);
-    const d = await callBridge(ENDPOINT, "shot", { ...target, full: !!opts.full, format, ...(opts.quality ? { quality: Number(opts.quality) } : {}) }, TIMEOUT_MS);
+    const d = await callBridge(ENDPOINT, "shot", { ...target, full: !!opts.full, format, ...(opts.quality !== undefined ? { quality: parseIntOpt("quality", opts.quality, 1) } : {}) }, TIMEOUT_MS);
     const saved = await saveScreenshot(d.data, { path: opts.out, ext });
     process.stdout.write(opts.json ? JSON.stringify({ path: saved.path, bytes: saved.bytes, tabId: d.tabId }, null, 2) + "\n" : `Screenshot saved: ${saved.path} (${saved.bytes} bytes)\n`);
     return;

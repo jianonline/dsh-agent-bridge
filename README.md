@@ -1,6 +1,6 @@
 # DSH Agent Bridge
 
-> **Version**: Bundle / Relay / MCP / CLI `1.6.0` · Chrome Extension `1.10.0`  
+> **Version**: Bundle / Relay / MCP / CLI `1.7.0` · Chrome Extension `1.11.0`  
 > **Docs**: [安装与使用说明 (中文)](INSTALL.md) · [Changelog (EN)](CHANGELOG.md) · [更新日志 (中文)](CHANGELOG.zh-CN.md) · [Release Notes](RELEASE_NOTES.md)
 
 A **local-only** Chrome MV3 extension + loopback relay (`127.0.0.1:9231`) + **DSH bundle** + **zero-dependency MCP stdio server** that lets AI agents drive tabs in your **real Chrome profile** (preserving your existing logins, sessions, extensions, and cookies) via `chrome.debugger` (CDP).
@@ -64,7 +64,9 @@ powershell -ExecutionPolicy Bypass -File install\install-windows.ps1
 - **Claude Code / Cursor / Windsurf / Codex CLI / Gemini CLI (MCP)**:
   ```bash
   ./install/install-unix.sh --mcp-config
-  # or: node mcp-server/index.mjs --print-config
+  # Lean 12-tool preset to save LLM context tokens:
+  ./install/install-unix.sh --mcp-config --preset core
+  # or: node mcp-server/index.mjs --print-config [--preset core]
   ```
   Paste the generated `mcpServers` block into your client's MCP configuration file.
 - **Terminal / Shell Agents (Zero-Dependency CLI)**:
