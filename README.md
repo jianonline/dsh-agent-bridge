@@ -1,6 +1,6 @@
 # DSH Agent Bridge
 
-> **Version**: Bundle / Relay / MCP / CLI `1.8.0` · Chrome Extension `1.12.0`  
+> **Version**: Bundle / Relay / MCP / CLI `1.8.1` · Chrome Extension `1.12.1`  
 > **Docs**: [安装与使用说明 (中文)](INSTALL.md) · [Changelog (EN)](CHANGELOG.md) · [更新日志 (中文)](CHANGELOG.zh-CN.md) · [Release Notes](RELEASE_NOTES.md)
 
 A **local-only** Chrome MV3 extension + loopback relay (`127.0.0.1:9231`) + **DSH bundle** + **zero-dependency MCP stdio server** that lets AI agents drive tabs in your **real Chrome profile** (preserving your existing logins, sessions, extensions, and cookies) via `chrome.debugger` (CDP).

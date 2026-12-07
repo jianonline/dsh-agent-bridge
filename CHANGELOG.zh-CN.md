@@ -3,6 +3,18 @@
 本文件记录 **dsh-agent-bridge** 的所有重要变更。  
 English changelog: [CHANGELOG.md](CHANGELOG.md)
 
+## [1.8.1] - 2026-12-07
+
+### 修复（Fixed）
+- **B1 后台标签页合成输入（`background.js`）**：新增 `ensureInputReady()`，在输入操作前激活后台标签页、聚焦或恢复窗口，并最多等待 2 秒直至页面可见；返回激活状态或警告。
+- **B2 macOS Meta 快捷键（`background.js`）**：为 Cmd+A/C/V/X/Z/Y 增加 CDP 编辑命令（`selectAll`、`copy`、`paste`、`cut`、`undo`、`redo`），并将 Cmd+Shift+Z 映射为 redo。
+- **B3 HTML5 拖放（`background.js`）**：当拖动起点为 draggable 元素或指定 `mode: "html5"` 时，使用合成的 `DataTransfer` 与 `DragEvent`；默认仍使用 mouse 拖动。
+- **B4 JavaScript 对话框竞态（`background.js`）**：新增 `withDialogOpened()`，通过监听对话框打开事件与操作竞速；对 `No dialog is showing` 每 200 ms 重试、最长 1.8 秒；batch 遇到弹窗时停止，并将后续步骤标记为 `skipped`。
+- **B5 `browser_batch` 结果回传（`lib/index.js`）**：新增 `buildBatchResults`，回传每步 `eval` 的 data 与 `wait_for` 的 `met`/`waitedMs`，并在文本摘要中显示 eval 短值与 wait 状态。
+- **N1 `browser_snapshot` reset/file 输入命名（`background.js`）**：为没有显式标签的 reset 按钮与 file 输入补充可读名称。
+- **N2 `browser_wait_for` 非法选择器（`background.js`）**：非法 CSS 选择器现在立即失败，不再持续轮询至超时。
+- **N3 `browser_upload` 非 file 输入报错（`background.js`）**：将原始错误替换为清楚、易读的提示。
+
 ## [1.8.0] - 2026-12-06
 
 ### 修复（Fixed）

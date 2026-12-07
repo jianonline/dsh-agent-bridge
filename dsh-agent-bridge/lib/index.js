@@ -36,6 +36,102 @@ export const Config = z.object({
   timeoutMs: z.number().default(60000),
 });
 
+/** Longest eval value shown in a batch text summary before it is ellipsized. */
+const BATCH_VALUE_MAX = 200;
+
+/**
+ * Compact one-line preview of an eval step's value for the batch text summary.
+ * Strings keep their JSON quotes so a value is distinguishable from a bare number;
+ * anything unsupported falls back to String(), and long values are clipped with "…".
+ */
+function batchValuePreview(value, max = BATCH_VALUE_MAX) {
+  if (typeof value === "string") {
+    // Clip the text itself, then re-wrap, so the preview stays a valid JSON string.
+    const text = value.replace(/\s+/g, " ");
+    return text.length > max ? `"${text.slice(0, max)}…"` : JSON.stringify(text);
+  }
+  let text;
+  try {
+    text = JSON.stringify(value);
+  } catch {
+    text = String(value);
+  }
+  if (text === undefined) text = String(value);
+  text = text.replace(/\s+/g, " ");
+  return text.length > max ? `${text.slice(0, max)}…` : text;
+}
+
+/** Per-step detail appended to a batch summary row (eval values, wait_for met/waitedMs). */
+function batchStepDetail(entry) {
+  const action = entry.action;
+  if (action === "eval" && entry.data !== undefined) {
+    return ` → ${batchValuePreview(entry.data.value)}`;
+  }
+  if (action === "wait_for" || action === "waitfor") {
+    const bits = [];
+    if (entry.met !== undefined) bits.push(`met=${entry.met}`);
+    if (Number.isFinite(entry.waitedMs)) bits.push(`waitedMs=${entry.waitedMs}ms`);
+    if (bits.length) return ` (${bits.join(" ")})`;
+  }
+  return "";
+}
+
+/**
+ * Normalize the relay's per-step results into a stable, machine-readable list.
+ *
+ * The relay stops at the first failing step, so `rawResults` is usually shorter than
+ * `steps`; the remaining entries are filled in as `skipped` so indexes always line up
+ * with the caller's `steps` array. Every entry is at least
+ * `{ index, action, ok, summary }`, plus `data` (verbatim relay payload), `error`
+ * (failure text), or `skipped`/`met`/`waitedMs` where they apply.
+ */
+function buildBatchResults(steps, rawResults) {
+  const entries = Array.isArray(rawResults) ? rawResults : [];
+  const results = [];
+  let failedIndex = -1;
+  for (let i = 0; i < steps.length; i += 1) {
+    const step = steps[i] || {};
+    const action = String(step.action || "").toLowerCase();
+    const fallback = action || `step ${i}`;
+    const raw = entries[i];
+    if (!raw) {
+      results.push({
+        index: i,
+        action,
+        ok: false,
+        skipped: true,
+        summary: fallback,
+        error: failedIndex >= 0 ? `skipped after step ${failedIndex} failed` : "not executed",
+      });
+      continue;
+    }
+    const ok = raw.ok !== false;
+    const entry = { index: i, action, ok, summary: String(raw.summary ?? fallback) };
+    if (raw.data !== undefined) entry.data = raw.data;
+    if (action === "wait_for" || action === "waitfor") {
+      const data = raw.data || {};
+      entry.met = ok ? data.met !== false : false;
+      if (Number.isFinite(data.waitedMs)) {
+        entry.waitedMs = data.waitedMs;
+      }
+      if (data.lastError) entry.lastError = String(data.lastError);
+    }
+    if (ok) {
+      results.push(entry);
+      continue;
+    }
+    entry.error = String(raw.error ?? "step failed");
+    // A timed-out wait_for is reported as a thrown error by the relay; recover its budget.
+    if (entry.waitedMs === undefined) {
+      const timedOut = /timed out after (\d+)\s*ms/i.exec(entry.error);
+      if (timedOut) entry.waitedMs = Number(timedOut[1]);
+    }
+    failedIndex = i;
+    results.push(entry);
+  }
+  return results;
+}
+
 /**
  * Register every browser tool on `ctx.tools`.
  */
@@ -899,7 +995,9 @@ export function apply(ctx, config) {
       "Run several browser actions in order against the same tab with a single relay round-trip, so filling a form does " +
       "not cost one tool round-trip per field. Each step reuses the arguments of a single browser_* tool " +
       "(click, hover, context_click, drag, type, select_option, check, scroll, click_at, key, wait_for, eval). " +
-      "Steps run sequentially; if one fails the rest are skipped and the error is returned.",
+      "Steps run sequentially; if one fails the rest are marked skipped and the error is returned. Every step's " +
+      "raw payload is returned in `results` (eval values under `data.value`, wait_for `met`/`waitedMs`), and the " +
+      "text summary shows eval values inline (long values truncated).",
     parameters: {
       ...TAB_PARAMS,
       ...FRAME_PARAMS,
@@ -910,10 +1008,10 @@ export function apply(ctx, config) {
           "Ordered actions. Each item is {action, ...args}; action is one of click|hover|context_click|drag|type|select_option|check|scroll|click_at|key|wait_for|eval.",
         items: {
           type: "object",
-          required: ["action"],
           properties: {
             action: {
               type: "string",
+              required: true,
               description: "Action name: click|hover|context_click|drag|type|select_option|check|scroll|click_at|key|wait_for|eval.",
             },
           },
@@ -925,7 +1023,11 @@ export function apply(ctx, config) {
       schema: { type: "object", additionalProperties: true },
       render: (_args, value) => {
         const rows = value.results
-          .map((r, i) => `${i}. ${r.ok ? "ok" : "FAILED"}: ${r.summary}${!r.ok && r.error ? ` — ${r.error}` : ""}`)
+          .map((r) => {
+            const mark = r.ok ? "ok" : r.skipped ? "skipped" : "FAILED";
+            const error = !r.ok && r.error ? ` — ${r.error}` : "";
+            return `${r.index}. ${mark}: ${r.summary}${batchStepDetail(r)}${error}`;
+          })
           .join("\n");
         return [{ type: "text", text: `${value.done}/${value.total} step(s) done in tab ${value.tabId}:\n${rows}` }];
       },
@@ -940,11 +1042,13 @@ export function apply(ctx, config) {
         { ...tabSelector(args), ...frameSelector(args), steps: normalizedSteps },
         batchTimeout,
       );
+      const results = buildBatchResults(normalizedSteps, data.results);
       return {
         tabId: data.tabId,
-        total: data.total,
-        done: data.done,
-        results: Array.isArray(data.results) ? data.results : [],
+        total: normalizedSteps.length,
+        done: results.filter((r) => r.ok).length,
+        ok: results.every((r) => r.ok),
+        results,
       };
     },
     presentCall: () => ({ card: "generic", title: "Run browser batch", kind: "other" }),

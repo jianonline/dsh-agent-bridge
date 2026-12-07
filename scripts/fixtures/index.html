@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh"><head><meta charset="utf-8"><title>AB 测试台</title>
+<style>
+ body{font-family:-apple-system,sans-serif;margin:20px}
+ .row{margin:10px 0;padding:8px;border:1px solid #ddd;border-radius:6px}
+ button{padding:6px 10px}
+ #drag{width:90px;height:60px;background:#8ab;cursor:grab}
+ #drop{width:160px;height:80px;border:2px dashed #888;display:flex;align-items:center;justify-content:center}
+</style></head><body>
+<h1>AB 测试台</h1>
+
+<div class="row" id="r-icons">
+  <button id="iconbtn" title="搜索按钮"><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt="放大镜"></button>
+  <button id="iconbtn2"><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt="未命名图标"></button>
+  <span>图标按钮测试（title/alt 回退）</span>
+</div>
+
+<div class="row" id="r-input">
+  <label>用户名 <input id="name" placeholder="请输入用户名" value="Saya"></label>
+  <label>密码 <input id="pwd" type="password" value="secret123"></label>
+  <input type="submit" id="sub1" value="提交按钮">
+  <input type="reset" id="sub2">
+  <input type="button" id="sub3" value="普通按钮">
+</div>
+
+<div class="row" id="r-form">
+  <label><input type="checkbox" id="cb1"> 勾选项</label>
+  <label><input type="radio" name="r" id="rd1" value="a"> A</label>
+  <label><input type="radio" name="r" id="rd2" value="b"> B</label>
+  <label><input type="checkbox" id="cb2" checked disabled> 已禁用</label>
+  <select id="sel">
+    <option value="1">选项 一</option>
+    <option value="2">选 项
+    二（含换行）</option>
+    <option value="3">选项三</option>
+  </select>
+</div>
+
+<div class="row" id="r-shadow"></div>
+
+<div class="row" id="r-drag">
+  <div id="drag" draggable="true">拖我</div>
+  <div id="drop">放下区</div>
+</div>
+
+<div class="row" id="r-upload">
+  <input type="file" id="file1">
+  <span id="fname">未选择</span>
+</div>
+
+<div class="row" id="r-log">
+  <button id="btn-log">写日志</button>
+  <button id="btn-alert">弹 alert</button>
+  <button id="btn-confirm">弹 confirm</button>
+  <button id="btn-prompt">弹 prompt</button>
+  <button id="btn-fetch">触发失败请求</button>
+  <button id="btn-json">塞入长文本带换行/空白</button>
+</div>
+
+<div class="row" id="r-long">
+  <div id="longname">
+     <span></span><span></span>
+  </div>
+</div>
+
+<div class="row" id="r-frame">
+  <iframe id="frame1" src="http://127.0.0.1:8898/iframe.html" width="420" height="200"></iframe>
+  <iframe id="frame2" src="iframe2.html" width="300" height="120"></iframe>
+</div>
+
+<div class="row" id="r-aria">
+  <div aria-hidden="true"><button id="hiddenbtn">不该看到我</button></div>
+  <div style="visibility:hidden"><button id="hiddenbtn2">也不该看到</button></div>
+  <div style="display:none"><button id="hiddenbtn3">也不该</button></div>
+</div>
+
+<script>
+// shadow DOM
+const host = document.getElementById('r-shadow');
+const sr = host.attachShadow({mode:'open'});
+sr.innerHTML = `<div style="padding:6px;border:1px dashed #c33">
+  <input id="sh-in" placeholder="shadow 里的输入框">
+  <button id="sh-btn">shadow 按钮</button>
+  <div id="sh-out">未点击</div></div>`;
+sr.getElementById('sh-btn').addEventListener('click', e=>{ sr.getElementById('sh-out').textContent='已点击'; });
+
+document.getElementById('btn-log').onclick=()=>{ console.log('debug-log-line'); console.warn('warn-line'); console.error('error-line'); };
+document.getElementById('btn-alert').onclick=()=>{ alert('我是 alert'); };
+document.getElementById('btn-confirm').onclick=()=>{ document.title = confirm('确认吗?') ? 'CONFIRMED' : 'DISMISSED'; };
+document.getElementById('btn-prompt').onclick=()=>{ const v = prompt('名字?', '默认值'); document.getElementById('fname').textContent = 'prompt='+v; };
+document.getElementById('btn-fetch').onclick=()=>{ fetch('http://127.0.0.1:8899/nope').catch(()=>{}); fetch('/definitely-404'); };
+document.getElementById('btn-json').onclick=()=>{ document.getElementById('longname').innerHTML = '<span>sass\n\n   with   spaces</span><span>第二个   ssss</span>'; };
+
+// drag & drop
+const d=document.getElementById('drag'), dz=document.getElementById('drop');
+d.addEventListener('dragstart', e=>{ e.dataTransfer.setData('text/plain','dragged'); });
+dz.addEventListener('dragover', e=>{ e.preventDefault(); dz.style.background='#dfd'; });
+dz.addEventListener('drop', e=>{ e.preventDefault(); dz.textContent='DROPPED:'+e.dataTransfer.getData('text/plain'); });
+</script>
+</body></html>

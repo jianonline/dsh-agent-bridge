@@ -13,10 +13,12 @@ import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
+import { createServer as createHttpServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { callBridge as callLiveBridge, probeHealth as probeLiveHealth } from "../dsh-agent-bridge/lib/core.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const errors = [];
@@ -517,7 +519,147 @@ async function runRelayIntegrationTests() {
   }
 }
 
+async function runLiveBrowserRegressionTests() {
+  const endpoint = (process.env.DSH_AGENT_BRIDGE_ENDPOINT || `http://127.0.0.1:${process.env.DSH_AGENT_BRIDGE_PORT || "9231"}`).replace(/\/+$/, "");
+  const health = await probeLiveHealth(endpoint);
+  if (!health || health.extensionConnected !== true) {
+    const reason = !health ? "relay unavailable" : "Chrome extension disconnected";
+    console.log(`SKIP Live browser regression tests (${reason})`);
+    return;
+  }
+
+  const fixtureNames = new Map([
+    ["/index.html", "index.html"],
+    ["/iframe.html", "iframe.html"],
+    ["/iframe2.html", "iframe2.html"],
+  ]);
+  const fixtureServer = createHttpServer((req, res) => {
+    let pathname;
+    try {
+      pathname = new URL(req.url || "/", "http://127.0.0.1").pathname;
+    } catch {
+      res.writeHead(400).end("Bad request");
+      return;
+    }
+    const fixtureName = fixtureNames.get(pathname);
+    if (!fixtureName) {
+      res.writeHead(404).end("Not found");
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(readFileSync(join(ROOT, "scripts", "fixtures", fixtureName)));
+  });
+  const openedTabIds = new Set();
+
+  try {
+    await new Promise((resolveListen, rejectListen) => {
+      fixtureServer.once("error", rejectListen);
+      fixtureServer.listen(0, "127.0.0.1", resolveListen);
+    });
+    const address = fixtureServer.address();
+    assert.ok(address && typeof address === "object", "fixture server did not bind an ephemeral TCP port");
+    const fixtureUrl = `http://127.0.0.1:${address.port}/index.html`;
+    const call = (action, params, timeoutMs = 8000) => callLiveBridge(endpoint, action, params, timeoutMs);
+
+    const opened = await call("open", { url: fixtureUrl, active: false, waitUntil: "load", timeoutMs: 5000 }, 9000);
+    assert.ok(Number.isInteger(opened.id), "open should return the new tab id in id");
+    openedTabIds.add(opened.id);
+    const tabId = opened.id;
+
+    // B1a: dispatch a click in a tab initially opened in the background and observe its console.
+    await call("console", { tabId, clear: true });
+    await call("click", { tabId, selector: "#btn-log" });
+    const consoleResult = await call("console", { tabId });
+    assert.ok(
+      Array.isArray(consoleResult.entries) && consoleResult.entries.some((entry) => String(entry.text || "").includes("debug-log-line")),
+      "background-tab click should emit debug-log-line in the console buffer",
+    );
+    console.log("OK   Live browser B1a (background-tab click reaches console)");
+
+    // B1b: the same initially-background tab must report the checkbox state as verified.
+    const checkResult = await call("check", { tabId, selector: "#cb1", checked: true });
+    assert.equal(checkResult.checked, true);
+    assert.equal(checkResult.requested, true);
+    assert.equal(checkResult.verified, true);
+    console.log("OK   Live browser B1b (background-tab checkbox verified)");
+
+    // B2: modifier bit 8 is Cmd on macOS; verify selection and replacement, not append.
+    await call("type", { tabId, selector: "#name", text: "abcdef" });
+    await call("key", { tabId, key: "a", modifiers: 8 });
+    const selection = await call("eval", {
+      tabId,
+      expr: "({selectionStart: document.querySelector('#name').selectionStart, selectionEnd: document.querySelector('#name').selectionEnd})",
+    });
+    assert.equal(selection.value.selectionStart, 0);
+    assert.equal(selection.value.selectionEnd, 6);
+    await call("type", { tabId, selector: "#name", text: "REPLACED" });
+    const replaced = await call("eval", { tabId, expr: "document.querySelector('#name').value" });
+    assert.equal(replaced.value, "REPLACED");
+    console.log("OK   Live browser B2 (macOS Cmd+A selects all and replaces)");
+
+    // B3: draggable elements use the HTML5 synthetic drag path and dispatch drop.
+    const dragResult = await call("drag", {
+      tabId,
+      from: { selector: "#drag" },
+      to: { selector: "#drop" },
+    });
+    const dropped = await call("eval", { tabId, expr: "document.querySelector('#drop').textContent" });
+    assert.equal(dragResult.mode, "html5-synthetic");
+    assert.ok(String(dropped.value).startsWith("DROPPED:"), `drop text should begin with DROPPED:, got ${JSON.stringify(dropped.value)}`);
+    console.log("OK   Live browser B3 (HTML5 drag dispatches drop)");
+
+    // B4: click returns once the prompt opens, then dialog handling resolves the race.
+    const promptClick = await call("click", { tabId, selector: "#btn-prompt" });
+    assert.equal(promptClick.dialogOpened, true, "click should report dialogOpened before returning");
+    const dialogResult = await call("dialog", { tabId, accept: true, promptText: "Saya-输入" });
+    assert.equal(dialogResult.handled, true);
+    const promptValue = await call("eval", { tabId, expr: "document.getElementById('fname').textContent" });
+    assert.equal(promptValue.value, "prompt=Saya-输入");
+    console.log("OK   Live browser B4 (prompt click/dialog race handled)");
+
+    // N1: snapshot gives both no-value native controls useful accessible names.
+    const snapshot = await call("snapshot", { tabId, max: 150 });
+    const snapshotNames = (snapshot.nodes || []).map((node) => String(node.name || ""));
+    assert.ok(snapshotNames.includes("重置") || snapshotNames.includes("Reset"), "reset input should have the name 重置/Reset");
+    assert.ok(snapshotNames.includes("选择文件") || snapshotNames.includes("Choose File"), "file input should have the name 选择文件/Choose File");
+    console.log("OK   Live browser N1 (reset/file inputs have snapshot names)");
+
+    // N2: invalid CSS must terminate promptly with a useful SyntaxError message.
+    const waitStarted = Date.now();
+    const waitResult = await call("waitFor", { tabId, selector: "div[[[bad", timeoutMs: 1200 }, 5000);
+    const waitElapsed = Date.now() - waitStarted;
+    assert.equal(waitResult.met, false);
+    assert.match(String(waitResult.lastError || ""), /not a valid selector/i);
+    assert.ok(waitResult.waitedMs < 1000, `invalid selector should return in under 1s (waitedMs=${waitResult.waitedMs})`);
+    assert.ok(waitElapsed < 1000, `invalid selector request should complete in under 1s (elapsed=${waitElapsed}ms)`);
+    console.log("OK   Live browser N2 (invalid selector fails fast with lastError)");
+
+    // N3: a non-file target gets a concise input[type=file] hint, not raw relay JSON.
+    let uploadError = "";
+    try {
+      await call("upload", { tabId, selector: "#name", files: ["/tmp/not-needed.txt"] });
+    } catch (err) {
+      uploadError = String((err && err.message) || err);
+    }
+    assert.match(uploadError, /input\[type=file\]/i, "upload error should mention input[type=file]");
+    assert.doesNotMatch(uploadError, /\{"code"/, "upload error should not expose raw JSON error details");
+    console.log("OK   Live browser N3 (upload error explains file-input requirement)");
+  } catch (err) {
+    errors.push(`FAIL Live browser regression tests:\n${err.stack || err.message || err}`);
+  } finally {
+    for (const tabId of openedTabIds) {
+      try {
+        await callLiveBridge(endpoint, "close", { tabId }, 5000);
+      } catch (err) {
+        errors.push(`FAIL Live browser cleanup (tab ${tabId}): ${String((err && err.message) || err)}`);
+      }
+    }
+    await new Promise((resolveClose) => fixtureServer.close(() => resolveClose()));
+  }
+}
+
 await runRelayIntegrationTests();
+await runLiveBrowserRegressionTests();
 
 if (errors.length) {
   console.error("\n" + errors.join("\n\n"));

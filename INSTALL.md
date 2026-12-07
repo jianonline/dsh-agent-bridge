@@ -1,6 +1,6 @@
 # DSH Agent Bridge — 安装与使用说明
 
-版本：DSH bundle `1.8.0` / Chrome extension `1.12.0` / relay `1.8.0`
+版本：DSH bundle `1.8.1` / Chrome extension `1.12.1` / relay `1.8.1`
 
 本仓库保存完整的 DSH Agent Bridge：DSH 工具插件、本地 command relay、Chrome MV3 扩展与启动/安装脚本。
 仓库是私有的，**鉴权 token 不入库**——每台机器安装时自行生成。

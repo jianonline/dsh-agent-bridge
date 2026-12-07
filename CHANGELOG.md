@@ -3,6 +3,18 @@
 All notable changes to **dsh-agent-bridge** are documented in this file.  
 中文更新日志请见 [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)。
 
+## [1.8.1] - 2026-12-07
+
+### Fixed
+- **B1 Background-tab synthetic input (`background.js`)**: Added `ensureInputReady()` to activate background tabs, focus or restore their windows, and wait up to 2 seconds for page visibility before input actions; returns activation status or a warning.
+- **B2 macOS Meta shortcuts (`background.js`)**: Added CDP editing commands for Cmd+A/C/V/X/Z/Y (`selectAll`, `copy`, `paste`, `cut`, `undo`, `redo`), including Cmd+Shift+Z for redo.
+- **B3 HTML5 drag-and-drop (`background.js`)**: Uses synthetic `DataTransfer` and `DragEvent` events when the source is draggable or `mode: "html5"` is selected; the default remains mouse-based dragging.
+- **B4 JavaScript dialog races (`background.js`)**: Added `withDialogOpened()` to race actions against dialog-opening events, retry `No dialog is showing` every 200 ms for up to 1.8 seconds, and stop batches with later steps marked `skipped` when a dialog opens.
+- **B5 `browser_batch` result reporting (`lib/index.js`)**: Added `buildBatchResults` to return each step's `eval` data and `wait_for` `met`/`waitedMs` values, with short eval values and wait status included in the text summary.
+- **N1 `browser_snapshot` reset/file input labels (`background.js`)**: Added readable fallback names for reset buttons and file inputs without explicit labels.
+- **N2 Invalid `browser_wait_for` selectors (`background.js`)**: Invalid CSS selectors now fail immediately instead of polling until the timeout.
+- **N3 `browser_upload` errors for non-file inputs (`background.js`)**: Replaced the raw error with a clear, readable message.
+
 ## [1.8.0] - 2026-12-06
 
 ### Fixed

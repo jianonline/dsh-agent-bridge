@@ -247,6 +247,52 @@ const tabsGet = (id) =>
       else resolve(tab || null);
     });
   });
+const windowsGet = (id) =>
+  new Promise((resolve) => {
+    chrome.windows.get(id, (win) => {
+      if (chrome.runtime.lastError) resolve(null);
+      else resolve(win || null);
+    });
+  });
+const windowsUpdate = (id, info) =>
+  new Promise((resolve, reject) => {
+    chrome.windows.update(id, info, (win) => {
+      const err = chrome.runtime.lastError;
+      if (err) reject(new Error(err.message));
+      else resolve(win || null);
+    });
+  });
+
+async function ensureInputReady(tabId) {
+  const tab = await tabsGet(tabId);
+  if (!tab) return { activated: false, warn: "tab is no longer available; input may be dropped" };
+  let activated = false;
+  let warn = "";
+  try {
+    if (tab.active === false) {
+      await tabsUpdate(tabId, { active: true });
+      activated = true;
+    }
+    const win = await windowsGet(tab.windowId);
+    if (win && (win.state === "minimized" || win.focused !== true)) {
+      await windowsUpdate(tab.windowId, win.state === "minimized" ? { state: "normal", focused: true } : { focused: true });
+      activated = true;
+    }
+  } catch (err) {
+    warn = `could not activate tab for input: ${(err && err.message) || err}`;
+  }
+  const deadline = Date.now() + 2000;
+  let visible = false;
+  while (Date.now() < deadline) {
+    try {
+      visible = (await evaluate(tabId, "document.visibilityState === 'visible'")) === true;
+    } catch (_) {}
+    if (visible) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  if (!visible && !warn) warn = "tab did not become visible; input may be dropped";
+  return { activated, ...(warn ? { warn } : {}) };
+}
 
 function waitForTabComplete(tabId, timeoutMs = 15000, expectedUrl = null) {
   const budget = Number.isInteger(timeoutMs) && timeoutMs > 0 ? Math.min(180000, timeoutMs) : 15000;
@@ -321,6 +367,45 @@ function send(tabId, method, params) {
       else resolve(res);
     });
   });
+}
+
+async function withDialogOpened(tabId, operation) {
+  const existing = dialogsByTab.get(tabId);
+  if (existing) return { tabId, dialogOpened: true, message: existing.message };
+  let opened = null;
+  let resolveOpened;
+  const dialogPromise = new Promise((resolve) => { resolveOpened = resolve; });
+  const onEvent = (source, method, params) => {
+    if (!source || source.tabId !== tabId || method !== "Page.javascriptDialogOpening") return;
+    opened = { message: String((params && params.message) || "") };
+    resolveOpened(opened);
+  };
+  chrome.debugger.onEvent.addListener(onEvent);
+  const input = async (method, params) => {
+    const result = await Promise.race([
+      send(tabId, method, params).then((value) => ({ value })),
+      dialogPromise.then((dialog) => ({ dialog })),
+    ]);
+    if (result.dialog) {
+      const error = new Error(result.dialog.message);
+      error.dialogOpened = true;
+      throw error;
+    }
+    return result.value;
+  };
+  try {
+    const value = await operation(input);
+    await Promise.race([dialogPromise, new Promise((resolve) => setTimeout(resolve, 50))]);
+    const lateDialog = opened || dialogsByTab.get(tabId);
+    if (lateDialog) return { tabId, dialogOpened: true, message: lateDialog.message };
+    // Callers spread the return value, so never hand back undefined from a void operation.
+    return value && typeof value === "object" ? value : {};
+  } catch (err) {
+    if (err && err.dialogOpened) return { tabId, dialogOpened: true, message: err.message };
+    throw err;
+  } finally {
+    chrome.debugger.onEvent.removeListener(onEvent);
+  }
 }
 
 async function pickTab(p) {
@@ -781,7 +866,10 @@ async function execute(cmd) {
               clean(childImgAlt) ||
               clean(e.getAttribute("placeholder")) ||
               clean(e.title) ||
-              clean(e.getAttribute("alt"))
+              clean(e.getAttribute("alt")) ||
+              (e.tagName === "INPUT" && e.type === "reset" ? (String(document.documentElement.lang || navigator.language || "").toLowerCase().startsWith("zh") ? "重置" : "Reset") : "") ||
+              (e.tagName === "INPUT" && e.type === "file" ? (String(document.documentElement.lang || navigator.language || "").toLowerCase().startsWith("zh") ? "选择文件" : "Choose File") : "") ||
+              clean(e.id)
             ).slice(0, 200);
             const out = { ref, kind, name };
             if (e.type !== "password" && e.type !== "checkbox" && e.type !== "radio" && "value" in e && e.value !== "") out.value = String(e.value).slice(0, 500);
@@ -901,6 +989,9 @@ async function execute(cmd) {
             lastError = null;
           } catch (err) {
             lastError = String((err && err.message) || err);
+            if ((err && err.name === "SyntaxError") || /not a valid selector|invalid selector/i.test(lastError)) {
+              return { met: false, waitedMs: Date.now() - started, lastError, invalidSelector: true };
+            }
           }
           await new Promise((r) => setTimeout(r, 100));
         }
@@ -920,7 +1011,8 @@ async function execute(cmd) {
       const deltaX = Number.isFinite(p.deltaX) ? Math.max(-5000, Math.min(5000, Number(p.deltaX))) : 0;
       const deltaY = Number.isFinite(p.deltaY) ? Math.max(-5000, Math.min(5000, Number(p.deltaY))) : 500;
       if (x < 0 || y < 0 || x > viewport.width || y > viewport.height) throw new Error("scroll point is outside the viewport");
-      if (deltaX === 0 && deltaY === 0) return { tabId: t.id, x: Math.round(x), y: Math.round(y), deltaX, deltaY, method: "no-op" };
+      if (deltaX === 0 && deltaY === 0) return { tabId: t.id, x: Math.round(x), y: Math.round(y), deltaX, deltaY, method: "no-op", activated: false };
+      const inputReady = await ensureInputReady(t.id);
       let timer;
       try {
         await Promise.race([
@@ -939,7 +1031,7 @@ async function execute(cmd) {
       } finally {
         clearTimeout(timer);
       }
-      return { tabId: t.id, x: Math.round(x), y: Math.round(y), deltaX, deltaY, method: "synthesizeScrollGesture" };
+      return { tabId: t.id, x: Math.round(x), y: Math.round(y), deltaX, deltaY, method: "synthesizeScrollGesture", ...inputReady };
     }
 
     case "select": {
@@ -1012,11 +1104,15 @@ async function execute(cmd) {
       );
       if (before && before.error) throw new Error(before.error);
       if (!before) throw new Error("control target not found");
+      const inputReady = before.current !== p.checked ? await ensureInputReady(t.id) : { activated: false };
       if (before.current !== p.checked) {
         const box = await targetBox(t.id, frame, p);
-        await send(t.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y });
-        await send(t.id, "Input.dispatchMouseEvent", { type: "mousePressed", x: box.x, y: box.y, button: "left", clickCount: 1, buttons: 1 });
-        await send(t.id, "Input.dispatchMouseEvent", { type: "mouseReleased", x: box.x, y: box.y, button: "left", clickCount: 1, buttons: 0 });
+        const checkResult = await withDialogOpened(t.id, async (input) => {
+          await input("Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y });
+          await input("Input.dispatchMouseEvent", { type: "mousePressed", x: box.x, y: box.y, button: "left", clickCount: 1, buttons: 1 });
+          await input("Input.dispatchMouseEvent", { type: "mouseReleased", x: box.x, y: box.y, button: "left", clickCount: 1, buttons: 0 });
+        });
+        if (checkResult.dialogOpened) return { ...checkResult, ...inputReady };
       }
       const actual = await evaluateIn(
         t.id,
@@ -1024,7 +1120,7 @@ async function execute(cmd) {
           return e instanceof HTMLInputElement ? !!e.checked : e.getAttribute("aria-checked") === "true"; })()`,
         fid,
       );
-      return { tabId: t.id, frameId: frame.frameId, checked: actual === true, requested: p.checked, verified: actual === p.checked };
+      return { tabId: t.id, frameId: frame.frameId, checked: actual === true, requested: p.checked, verified: actual === p.checked, ...inputReady };
     }
 
     case "clickAt": {
@@ -1038,12 +1134,16 @@ async function execute(cmd) {
       if (x < 0 || y < 0 || x >= viewport.width || y >= viewport.height) throw new Error("click point is outside the viewport");
       const clickCount = p.clickCount === 2 ? 2 : 1;
       const modifiers = Number.isInteger(p.modifiers) ? p.modifiers : 0;
-      await send(t.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y, modifiers });
-      for (let c = 1; c <= clickCount; c += 1) {
-        await send(t.id, "Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: c, buttons: 1, modifiers });
-        await send(t.id, "Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: c, buttons: 0, modifiers });
-      }
-      return { tabId: t.id, x: Math.round(x), y: Math.round(y), clickCount, viewportWidth: viewport.width, viewportHeight: viewport.height };
+      const inputReady = await ensureInputReady(t.id);
+      const clickResult = await withDialogOpened(t.id, async (input) => {
+        await input("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, modifiers });
+        for (let c = 1; c <= clickCount; c += 1) {
+          await input("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: c, buttons: 1, modifiers });
+          await input("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: c, buttons: 0, modifiers });
+        }
+      });
+      if (clickResult.dialogOpened) return { ...clickResult, ...inputReady };
+      return { tabId: t.id, x: Math.round(x), y: Math.round(y), clickCount, viewportWidth: viewport.width, viewportHeight: viewport.height, ...inputReady };
     }
 
     case "click": {
@@ -1056,16 +1156,20 @@ async function execute(cmd) {
       const clicked = Number.isInteger(p.ref) ? `ref ${p.ref}` : p.selector;
       const clickCount = p.clickCount === 2 ? 2 : 1;
       const modifiers = Number.isInteger(p.modifiers) ? p.modifiers : 0;
-      await send(t.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y, modifiers });
-      for (let c = 1; c <= clickCount; c += 1) {
-        await send(t.id, "Input.dispatchMouseEvent", {
-          type: "mousePressed", x: box.x, y: box.y, button: "left", clickCount: c, buttons: 1, modifiers,
-        });
-        await send(t.id, "Input.dispatchMouseEvent", {
-          type: "mouseReleased", x: box.x, y: box.y, button: "left", clickCount: c, buttons: 0, modifiers,
-        });
-      }
-      return { tabId: t.id, clicked, frameId: frame.frameId, clickCount, x: Math.round(box.x), y: Math.round(box.y) };
+      const inputReady = await ensureInputReady(t.id);
+      const clickResult = await withDialogOpened(t.id, async (input) => {
+        await input("Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y, modifiers });
+        for (let c = 1; c <= clickCount; c += 1) {
+          await input("Input.dispatchMouseEvent", {
+            type: "mousePressed", x: box.x, y: box.y, button: "left", clickCount: c, buttons: 1, modifiers,
+          });
+          await input("Input.dispatchMouseEvent", {
+            type: "mouseReleased", x: box.x, y: box.y, button: "left", clickCount: c, buttons: 0, modifiers,
+          });
+        }
+      });
+      if (clickResult.dialogOpened) return { ...clickResult, ...inputReady };
+      return { tabId: t.id, clicked, frameId: frame.frameId, clickCount, x: Math.round(box.x), y: Math.round(box.y), ...inputReady };
     }
 
     case "type": {
@@ -1130,19 +1234,23 @@ async function execute(cmd) {
         if (!ok) throw new Error("selector not found: " + p.selector);
       }
       const text = String(p.text ?? "");
-      if (text.length === 0) {
-        for (const type of ["keyDown", "keyUp"]) {
-          await send(t.id, "Input.dispatchKeyEvent", {
-            type,
-            key: "Backspace",
-            code: "Backspace",
-            windowsVirtualKeyCode: 8,
-          });
+      const inputReady = await ensureInputReady(t.id);
+      const typeResult = await withDialogOpened(t.id, async (input) => {
+        if (text.length === 0) {
+          for (const type of ["keyDown", "keyUp"]) {
+            await input("Input.dispatchKeyEvent", {
+              type,
+              key: "Backspace",
+              code: "Backspace",
+              windowsVirtualKeyCode: 8,
+            });
+          }
+        } else {
+          await input("Input.insertText", { text });
         }
-      } else {
-        await send(t.id, "Input.insertText", { text });
-      }
-      return { tabId: t.id, frameId: frame.frameId, typed: text.length };
+      });
+      if (typeResult.dialogOpened) return { ...typeResult, ...inputReady };
+      return { tabId: t.id, frameId: frame.frameId, typed: text.length, ...inputReady };
     }
 
     case "key": {
@@ -1161,9 +1269,19 @@ async function execute(cmd) {
         downParams.text = p.text;
         downParams.unmodifiedText = p.text;
       }
-      await send(t.id, "Input.dispatchKeyEvent", downParams);
-      await send(t.id, "Input.dispatchKeyEvent", { ...base, type: "keyUp" });
-      return { tabId: t.id, key: p.key, modifiers };
+      const platform = navigator.userAgentData && navigator.userAgentData.platform ? navigator.userAgentData.platform : navigator.platform;
+      if (/Mac/i.test(platform || "") && (modifiers & 8)) {
+        const key = String(p.key || "").toLowerCase();
+        const command = key === "a" ? "selectAll" : key === "c" ? "copy" : key === "v" ? "paste" : key === "x" ? "cut" : key === "z" ? (modifiers & 2 ? "redo" : "undo") : key === "y" ? "redo" : "";
+        if (command) downParams.commands = [command];
+      }
+      const inputReady = await ensureInputReady(t.id);
+      const keyResult = await withDialogOpened(t.id, async (input) => {
+        await input("Input.dispatchKeyEvent", downParams);
+        await input("Input.dispatchKeyEvent", { ...base, type: "keyUp" });
+      });
+      if (keyResult.dialogOpened) return { ...keyResult, ...inputReady };
+      return { tabId: t.id, key: p.key, modifiers, ...inputReady };
     }
 
     case "hover": {
@@ -1172,6 +1290,7 @@ async function execute(cmd) {
       await attach(t.id);
       const frame = await resolveFrame(t.id, p);
       const box = await targetBox(t.id, frame, p);
+      const inputReady = await ensureInputReady(t.id);
       await send(t.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y, buttons: 0 });
       await new Promise((r) => setTimeout(r, 80));
       await send(t.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x + 1, y: box.y, buttons: 0 });
@@ -1183,6 +1302,7 @@ async function execute(cmd) {
         frameId: frame.frameId,
         x: Math.round(box.x),
         y: Math.round(box.y),
+        ...inputReady,
       };
     }
 
@@ -1192,6 +1312,7 @@ async function execute(cmd) {
       await attach(t.id);
       const frame = await resolveFrame(t.id, p);
       const box = await targetBox(t.id, frame, p);
+      const inputReady = await ensureInputReady(t.id);
       await send(t.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y, buttons: 0 });
       await send(t.id, "Input.dispatchMouseEvent", {
         type: "mousePressed", x: box.x, y: box.y, button: "right", clickCount: 1, buttons: 2,
@@ -1205,6 +1326,7 @@ async function execute(cmd) {
         frameId: frame.frameId,
         x: Math.round(box.x),
         y: Math.round(box.y),
+        ...inputReady,
       };
     }
 
@@ -1222,6 +1344,10 @@ async function execute(cmd) {
           ? `(() => { ${QUERY_DEEP_FN} return __qDeep(document, ${sel(p.selector)}); })()`
           : null;
       if (!expr) throw new Error("upload needs ref or selector pointing at an input[type=file]");
+      const targetType = await evaluateIn(t.id, `(() => { const e = ${expr}; return e ? { tag: e.tagName.toLowerCase(), type: e.type || "" } : null; })()`, evalFrameId(frame));
+      if (!targetType) throw new Error(Number.isInteger(p.ref) ? `stale or unknown ref: ${p.ref}` : `selector not found: ${p.selector}`);
+      if (targetType.tag !== "input" || targetType.type !== "file") throw new Error("upload target must be an input[type=file]");
+      const inputReady = await ensureInputReady(t.id);
       const handle = await evaluateHandleIn(t.id, expr, evalFrameId(frame));
       if (!handle || !handle.objectId) {
         throw new Error(Number.isInteger(p.ref) ? `stale or unknown ref: ${p.ref}` : `selector not found: ${p.selector}`);
@@ -1244,6 +1370,7 @@ async function execute(cmd) {
         requested: files.length,
         accepted: after ? after.files : [],
         name: after ? after.name : "",
+        ...inputReady,
       };
     }
 
@@ -1271,6 +1398,43 @@ async function execute(cmd) {
       }
       const steps = Number.isInteger(p.steps) ? Math.max(2, Math.min(50, p.steps)) : 12;
       const holdMs = Number.isInteger(p.holdMs) ? Math.max(0, Math.min(2000, p.holdMs)) : 60;
+      const inputReady = await ensureInputReady(t.id);
+      const fromExpr = Number.isInteger(from.ref) || from.selector ? targetElementExpr(from) : `document.elementFromPoint(${a.x}, ${a.y})`;
+      const toExpr = Number.isInteger(to.ref) || to.selector ? targetElementExpr(to) : `document.elementFromPoint(${b.x}, ${b.y})`;
+      const isDraggable = await evaluateIn(t.id, `(() => { const e = ${fromExpr}; return !!(e && (e.draggable || (e.closest && e.closest('[draggable="true"]')))); })()`, frameId);
+      if (p.mode === "html5" || (p.mode !== "mouse" && isDraggable)) {
+        // Fallback: synthesize HTML5 drag events with DataTransfer when CDP drag interception is unavailable.
+        const dragResult = await evaluateIn(t.id, `(() => {
+          const source = ${fromExpr};
+          const target = ${toExpr};
+          if (!source || !target) throw new Error("HTML5 drag source or target not found");
+          const sourceRect = source.getBoundingClientRect();
+          const targetRect = target.getBoundingClientRect();
+          const startX = sourceRect.left + sourceRect.width / 2;
+          const startY = sourceRect.top + sourceRect.height / 2;
+          const endX = targetRect.left + targetRect.width / 2;
+          const endY = targetRect.top + targetRect.height / 2;
+          const dataTransfer = new DataTransfer();
+          dataTransfer.setData("text/plain", "");
+          const dispatch = (element, type, x, y) => element.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer, clientX: x, clientY: y }));
+          dispatch(source, "dragstart", startX, startY);
+          dispatch(target, "dragenter", endX, endY);
+          dispatch(target, "dragover", endX, endY);
+          dispatch(target, "drop", endX, endY);
+          dispatch(source, "dragend", endX, endY);
+          return { source: source.tagName.toLowerCase(), target: target.tagName.toLowerCase() };
+        })()`, frameId);
+        return {
+          tabId: t.id,
+          frameId,
+          from: { x: Math.round(a.x), y: Math.round(a.y) },
+          to: { x: Math.round(b.x), y: Math.round(b.y) },
+          steps,
+          mode: "html5-synthetic",
+          ...inputReady,
+          ...(dragResult && dragResult.error ? { warn: dragResult.error } : {}),
+        };
+      }
       await send(t.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x: a.x, y: a.y, buttons: 0 });
       await new Promise((r) => setTimeout(r, 30));
       await send(t.id, "Input.dispatchMouseEvent", {
@@ -1292,6 +1456,8 @@ async function execute(cmd) {
         from: { x: Math.round(a.x), y: Math.round(a.y) },
         to: { x: Math.round(b.x), y: Math.round(b.y) },
         steps,
+        mode: "mouse",
+        ...inputReady,
       };
     }
 
@@ -1397,7 +1563,16 @@ async function execute(cmd) {
         if (p.accept && p.promptText !== undefined) {
           handleParams.promptText = String(p.promptText);
         }
-        await send(t.id, "Page.handleJavaScriptDialog", handleParams);
+        const deadline = Date.now() + 1800;
+        for (;;) {
+          try {
+            await send(t.id, "Page.handleJavaScriptDialog", handleParams);
+            break;
+          } catch (err) {
+            if (!/No dialog is showing/i.test(String((err && err.message) || err)) || Date.now() >= deadline) throw err;
+            await new Promise((r) => setTimeout(r, 200));
+          }
+        }
         dialogsByTab.delete(t.id);
         handled = true;
       }
@@ -1441,6 +1616,7 @@ async function execute(cmd) {
       if (!tab) throw new Error("no matching tab");
       const results = [];
       let done = 0;
+      let dialogOpened = false;
       const steps = Array.isArray(p.steps) ? p.steps : [];
       for (let i = 0; i < steps.length; i += 1) {
         const step = steps[i] || {};
@@ -1565,12 +1741,16 @@ async function execute(cmd) {
           }
           done += 1;
           results.push({ ok: true, summary, data });
+          if (data && data.dialogOpened) {
+            dialogOpened = true;
+            break;
+          }
         } catch (err) {
           results.push({ ok: false, summary, error: String((err && err.message) || err) });
           break;
         }
       }
-      return { tabId: tab.id, total: steps.length, done, results };
+      return { tabId: tab.id, total: steps.length, done, results, ...(dialogOpened ? { dialogOpened: true, skipped: steps.length - done } : {}) };
     }
 
     case "detach": {
