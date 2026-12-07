@@ -2,6 +2,14 @@
 
 All notable changes to **dsh-agent-bridge** are documented in this file.
 
+## [1.3.0] - 2026-12-06
+
+### Fixed
+- **Strict FIFO per-tab enqueueing & inflight counter safety (`background.js`)**: Refactored `dispatchCommand` into `await enqueueCommand(cmd)` inside `pollLoop` so the <1ms `pickTab` lookup finishes in arrival order before chaining onto `tabQueues`, eliminating microtask ordering races and ensuring `inflightCount` cannot leak if tab resolution throws.
+- **Shadow DOM `aria-hidden` inheritance (`background.js`)**: Replaced `e.closest('[aria-hidden="true"]')` in `browser_snapshot` with a Shadow-root-crossing `isAriaHidden()` walker so controls inside hidden Shadow DOM hosts are properly excluded.
+- **Batch `click_at` double-click & modifiers (`background.js`)**: Forwarded `clickCount` and `modifiers` inside `batch` `click_at` steps (matching `lib/index.js` normalization).
+- **Future-proof CDP cookie retrieval (`background.js`)**: Added automatic fallback from `Network.getAllCookies` to `Storage.getCookies` in `browser_cookies`.
+
 ## [1.2.0] - 2026-12-06
 
 ### Fixed

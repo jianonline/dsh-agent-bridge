@@ -735,10 +735,23 @@ async function execute(cmd) {
             }
           };
           walkTree(document);
+          const isAriaHidden = (el) => {
+            let cur = el;
+            while (cur) {
+              if (cur.getAttribute && cur.getAttribute("aria-hidden") === "true") return true;
+              if (cur.parentElement) {
+                cur = cur.parentElement;
+              } else {
+                const root = cur.getRootNode && cur.getRootNode();
+                cur = root && root.host ? root.host : null;
+              }
+            }
+            return false;
+          };
           const visible = candidates.filter((e) => {
             const style = getComputedStyle(e);
             const rect = e.getBoundingClientRect();
-            return !e.hidden && !e.closest('[aria-hidden="true"]') && style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity) !== 0 && rect.width > 0 && rect.height > 0;
+            return !e.hidden && !isAriaHidden(e) && style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity) !== 0 && rect.width > 0 && rect.height > 0;
           });
           const allNodes = [];
           const sigs = [];
@@ -1325,7 +1338,12 @@ async function execute(cmd) {
       const t = await pickTab(p);
       if (!t) throw new Error("no matching tab");
       await attach(t.id);
-      const r = await send(t.id, "Network.getAllCookies", {});
+      let r;
+      try {
+        r = await send(t.id, "Network.getAllCookies", {});
+      } catch (_) {
+        r = await send(t.id, "Storage.getCookies", {});
+      }
       const flt = p.filter || "";
       const cookies = r.cookies
         .filter((c) => !flt || (c.domain || "").includes(flt) || (c.name || "").includes(flt))
@@ -1480,7 +1498,9 @@ async function execute(cmd) {
               if (!Number.isFinite(step.x) || !Number.isFinite(step.y)) throw new Error("batch click_at needs numeric x and y");
               sub.x = step.x;
               sub.y = step.y;
-              summary = `click_at (${step.x}, ${step.y})`;
+              if (step.clickCount !== undefined) sub.clickCount = step.clickCount;
+              if (step.modifiers !== undefined) sub.modifiers = step.modifiers;
+              summary = `${step.clickCount === 2 ? "double-click_at" : "click_at"} (${step.x}, ${step.y})`;
               break;
             case "key":
               if (typeof step.key !== "string") throw new Error("batch key needs a key name");
@@ -1564,8 +1584,7 @@ async function resolveCommandQueueKey(cmd) {
   return "active";
 }
 
-async function dispatchCommand(cmd) {
-  inflightCount += 1;
+async function enqueueCommand(cmd) {
   const run = async () => {
     let out;
     try {
@@ -1586,6 +1605,7 @@ async function dispatchCommand(cmd) {
   };
 
   if (CONCURRENT_ACTIONS.has(cmd.action)) {
+    inflightCount += 1;
     run().finally(() => {
       inflightCount = Math.max(0, inflightCount - 1);
     });
@@ -1593,6 +1613,7 @@ async function dispatchCommand(cmd) {
   }
 
   const key = await resolveCommandQueueKey(cmd);
+  inflightCount += 1;
   const prev = tabQueues.get(key) || Promise.resolve();
   const next = prev.catch(() => {}).then(run);
   const tail = next.finally(() => {
@@ -1620,7 +1641,7 @@ async function pollLoop() {
       setBadge(true);
       backoffMs = 1500;
       if (!cmd || cmd.none) continue;
-      dispatchCommand(cmd);
+      await enqueueCommand(cmd);
     } catch (e) {
       setBadge(false);
       await new Promise((r) => setTimeout(r, backoffMs));
